@@ -183,8 +183,14 @@ python tools/deploy.py --apk-only --serial <serial>
 - 光标统一使用 `#sheet-cursor-preview` 金色胶囊；只有一套位置状态和一条阅读存档。
 - 渲染器恒为 preview 模式；演奏态由 Java `mPerformMode` 控制整小节高亮（命中标记另走结果接口），不切 magic、不重绘。
 - 点谱面定位不主动滚屏；进度条、恢复和回起点允许滚动。重画光标不得无条件抢回视口。
-- 渲染调度使用 setTimeout 补丁，避免长曲 MessageChannel 排队饿死交互 JS。
-- 恢复/跳转到未渲染位置时显示载入卡；以目标小节真正上屏为完成判据，并提供取消与完整状态回滚。
+- 长谱逐行绘制只挂载视口附近行；SVG 高度按 1024 单位批量 resize，末行强制精确尺寸。谱面顶部缓存只在 header 高度不变的页面有效。
+- deep traversal 常规每轮跑满 8ms 让出，跳转等待放宽到 128ms；渲染调度必须使用 setTimeout，不恢复 MessageChannel。
+- 常规渲染日志默认静默，错误（error/failed/failure/exception/fatal/crash）仍走 `console.error`；
+  完整日志由调试会话打开（`SheetView.setRenderDebug` 注入 `window.__wbRenderDebug`），不要把逐行日志接回 Binder/UI 线程。
+- 恢复/跳转到未渲染位置时显示载入卡；跳转以目标小节的布局坐标进入视口为完成判据，恢复以目标行画出、强制滚动后的 `queryMeasureReadyAfterScroll` 结果或光标落位为判据，并提供取消与完整状态回滚。
+- 恢复远跳时，目标行未布局前不要滚动、不要采信 `wbMeasureVisible` 的 y（可能返回曲首附近的临时坐标）；目标行画出后先发起一次目标滚动。`wbMeasureVisible` 可能只回行内 y（`y*zoom` 明显小于 `scrollY`），恢复强制滚动后用 `y*zoom + scrollY` 还原；光标已落到目标但坐标仍判 false 时按落位解锁。
+- 恢复或远跳转后选段端点行可能晚布局：`sectionRefresh` 只重画现有括号，端点就绪时补算 `collectSectionKeys`；空集/未到时不判段外，起终点始终放行。
+- 选段补画 dirty 只在 `beginJumpWait` / `restoreSection` 标记；新增整页重建入口必须在那里补标记。deferred 重试上限 5 次（每 800ms 一次），超了保留 dirty、只等渲染事件。
 - 迟到 JS 回调必须校验当前目标身份；Activity 销毁后不得继续触达 listener。
 
 ### 结果与存档
@@ -268,7 +274,8 @@ python tools/deploy.py --apk-only --serial <serial>
 4. 有新增曲集时，在打包和同步前补封面（使用装有 Pillow 的本机解释器）：
 
    ```bash
-   py -3 tools/fetch_covers.py --only <cover_uuid>
+   py -3 tools/fetch_covers.py                     # 不确定缺口：比对 catalog 与 covers/，只下缺的
+   py -3 tools/fetch_covers.py --only <cover_uuid>  # 已知缺哪张：定向补
    ```
 
 5. 检查新包 zip CRC、包含 `sheet.xml.enc`，并确认 `library/sheets/manifest.json` 的 `failed_list` 为空。失败可重跑补下，不是永久黑名单。

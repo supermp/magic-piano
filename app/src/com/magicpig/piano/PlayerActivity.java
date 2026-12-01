@@ -56,16 +56,16 @@ public class PlayerActivity extends Activity {
     /**
      * 恢复要跳到的目标 {measure, voice, offset}；null = 非恢复流程。
      *
-     * 解锁条件是「目标小节**真的滚到屏幕里**且画面安静」，不是任何定时器 ——
-     * 低性能设备（T618/Chromium 74）上"判稳 20s 封顶"先到、整页还在画，
-     * 那时撤卡片用户会看到谱面停在原地、点了也没反应，跳转要再等几十秒。
-     *
+     * 正常解锁条件：目标行画出后先滚一次，随后坐标可见或光标已落到目标；
+     * 超时/渲染停滞另有兜底路径，不采信目标行未布局时的临时坐标。
      */
     private int[] mRestoreTarget;
-    /** 恢复目标已真的滚到屏幕内（跳转已发生） */
+    /** 恢复/跳转解锁已确认（轮询成功或看门狗/判稳兜底） */
     private boolean mJumpConfirmed;
     private long mRestorePollStart;
     private long mRestoreLastScrollAttempt;
+    /** 目标行画出后是否已经发起过一次目标滚动（避免把目标行画出前的旧坐标当真） */
+    private boolean mRestoreScrolledForTarget;
     /** 上一次轮询时渲染器画到的小节 + 时间戳：用来判"渲染是不是停了" */
     private int mRestoreLastDrawn = -1;
     private long mRestoreLastDrawnAt;
@@ -73,9 +73,9 @@ public class PlayerActivity extends Activity {
     private int mRestoreDrawnStuck;
     /**
      * 恢复等待的**总**上限（25 秒）。三条提前退出（见 {@link #mRestorePollRun}：
-     * 目标上屏 / 目标已画但滚动失效 / 渲染停滞）优先，这个上限只是最后的硬保底。
+     * 目标确认 / 目标已画但滚动失效 / 渲染停滞）优先，这个上限只是最后的硬保底。
      * 只靠固定超时兜底会让卡片停在“正在准备第 x/y 小节”上不动、不点取消就一直等：
-     * 手机上长曲（384 小节）逐行渲染本来就要几十秒。
+     * 长曲（数百小节）逐行渲染本来就要几十秒。
      */
     private static final long RESTORE_POLL_MAX_MS = 25000;
     /**
@@ -177,7 +177,8 @@ public class PlayerActivity extends Activity {
     private int mSecStartM = -1, mSecStartO = 0, mSecStartV = 0;
     private int mSecEndM = -1, mSecEndO = 0, mSecEndV = 0;
     /**
-     * 渲染器上报的「段内音符集合」("measure|offset|voice")，null = 还没收到。
+     * 渲染器上报的「段内音符集合」("measure|offset|voice")，null = 还没收到；
+     * 空集 = 恢复时端点尚未布局，等 sectionRefresh 补算。
      * 这是唯一跨声部也正确的依据：渲染器按**真实时长**算（listAllChordContainer），
      * 左右手天然一致；而 offset 只是"声部内序号"，左右手各自编号，单独比必然出错。
      */
@@ -209,7 +210,7 @@ public class PlayerActivity extends Activity {
     /** 运行时申请录音权限的请求码（onRequestPermissionsResult 里按它分流） */
     private static final int REQ_MIC = 41;
 
-    /** 谱面整页是否已画完（跳转/恢复要等它，避免和渲染抢 CPU） */
+    /** 整页渲染回调是否已到（不代表 DOM 已稳定）；恢复/跳转不靠它，迟到存档靠它补一次恢复。 */
     private boolean mRendered = false;
     /**
      * 「曲首光标待放」：已决定要放，但还在等画面稳定（绘制/重排彻底停下）。
@@ -290,8 +291,8 @@ public class PlayerActivity extends Activity {
     /**
      * 上次阅读现场是否**已经真正从 LibraryStore 读出来**（bootstrap 里赋值后才置 true）。
      *
-     * 时序坑：`restoreSavedState()` 由 `onSheetRendered`（JS 渲染
-     * 完成）触发，而 `mResumeCursor` 是在 bootstrap 的后台线程里读完、再 `runOnUiThread`
+     * 时序坑：`restoreSavedState()` 由 `onSheetRendered`（整页渲染
+     * 回调）触发，而 `mResumeCursor` 是在 bootstrap 的后台线程里读完、再 `runOnUiThread`
      * 赋值 —— 小曲子渲染只要 1~2 秒，而 bootstrap 还要在后台读目录、数小节，于是渲染先完成、存档还没读出来，
      * 那时 `mResumeCursor == null` 被当成"本来就没存档"，`mCursorRestored = true` 永久放弃；
      * 等 bootstrap 赋完值也没人再调，用户就再也看不到"是否载入上次状态"的询问。
@@ -300,7 +301,7 @@ public class PlayerActivity extends Activity {
     private boolean mResumeScanned;
     /** 上次退出时仍生效的选段 {startM,startO,startV,endM,endO,endV}；null = 没有 */
     private int[] mResumeSection;
-    /** 恢复只做一次：首屏画完后定位过去，之后的重绘不再把用户拽走 */
+    /** 恢复只做一次：首屏/整页渲染回调入口都可以触发，之后的重绘不再把用户拽走 */
     private boolean mCursorRestored;
     /** 「已排了一次延迟恢复」：试听/演奏中跳过后允许重试，但别重复排队 */
     private boolean mRestoreScheduled;
@@ -310,15 +311,11 @@ public class PlayerActivity extends Activity {
     private int mRestoreLeft;
 
     /**
-     * 统一的"等目标小节上屏"等待：**恢复存档**和**拖进度条跳转**共用一套。
+     * 拖进度条跳转的目标 {measure, voice, offset}；null = 没有跳转。
      *
-     * 两者耗时都在同一件事上 —— 渲染器按小节顺序逐行画，目标在很后面时
-     * `scrollTo` 只把请求缓存起来（`lastSyncScrollCache`），要等那一行画完才真的滚。
-     * 所以共用同一张载入框（文案「正在准备第 x 小节…」+ 取消按钮），
-     * 轮询 `queryMeasureReady`，上屏就撤；超时也撤，绝不把页面永久锁死。
-     *
-     * 存的是 **{measure, voice, offset}**（与 `queryMeasureReady` / `placeCursorAt`
-     * 一致）；只有 `moveCursor` 是 (measure, offset, voice)，调用时要换序。
+     * 恢复存档有独立的 `mRestoreTarget` / `mRestorePollRun`；两者共用载入框和取消按钮。
+     * 存序与 `queryMeasureReady` / `placeCursorAt` 一致；只有 `moveCursor` 是
+     * (measure, offset, voice)，调用时要换序。
      */
     private int[] mJumpTarget;
     /** 取消跳转时回到的位置（发起跳转前光标所在处；-1 = 尚未定位过） */
@@ -607,6 +604,8 @@ public class PlayerActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         mSheet = new SheetView(this);
+        // 调试会话顺带打开渲染器完整日志：那正是排障时最需要的东西
+        mSheet.setRenderDebug(mDebugSession);
         mSheet.setUserActionListener(scroll -> {
             // 任何动作（滚谱 / 点音符）都算"用户还在这儿"
             mLastUserActionMs = SystemClock.elapsedRealtime();
@@ -639,6 +638,17 @@ public class PlayerActivity extends Activity {
                 // 画到哪了：载入框靠它显示「当前/目标」进度（冷启动时目标位置换成
                 // 整曲小节数，所以这里只要有载入框就刷新，不再限定"跳转/恢复中"）
                 if (lastMeasure >= 0) mWaitDrawnMeasure = lastMeasure;
+                final int[] jump = mJumpTarget;
+                if (jump != null && lastMeasure >= jump[0]) {
+                    // 批次经过目标小节后先确认；失败时后续批次还会再查，
+                    // 800ms 轮询只作兜底。
+                    mSheet.queryMeasureReady(jump[0], jump[1], jump[2], vis -> {
+                        if (!vis || mJumpTarget != jump) return;
+                        Log.i(TAG, "跳转目标（第 " + AlgoEngine.get().measureNumber(jump[0])
+                                + " 小节）已上屏，撤载入框");
+                        endJumpWait();
+                    });
+                }
                 // 只有"等目标小节"（跳转/恢复）才需要刷进度文案；冷启动是统一的
                 // 「正在初始化曲谱…」，每批行都去重设一次纯属浪费
                 if (mLoadingBusy && (mRestoring || mJumpTarget != null)) updateWaitText();
@@ -653,8 +663,7 @@ public class PlayerActivity extends Activity {
                 if (rows + 1 < FIRST_SCREEN_ROWS) return;
                 mFirstRowsShown = true;
                 // 首屏这几行已经画出来了，剩下的行会继续在后台补。
-                // 不等 onSheetOverallLoaded（整页）：大谱面整页要 7 秒多，
-                // 而首屏一秒左右就可见 —— 原版观感快就是因为不等整页。
+                // 不等 onSheetOverallLoaded（它只是整页渲染回调）：长谱的后续行可能明显晚于首屏。
                 Log.i(TAG, "首屏谱表已出（已绘制到第 " + (rows + 1) + " 行）");
                 showLoading(false);
                 openEntryButtons();
@@ -679,24 +688,26 @@ public class PlayerActivity extends Activity {
                 // 同上：按返回后渲染才收尾是常态（大谱面要好几秒），别再往下走
                 if (uiGone()) return;
                 mRendered = true;
-                // 整页都画完了 → 首屏自然也算"已出"（短谱行数不足 FIRST_SCREEN_ROWS
+                // 整页渲染回调到了 → 首屏自然也算"已出"（短谱行数不足 FIRST_SCREEN_ROWS
                 // 时就是靠这里撤掉遮罩的）
                 mFirstRowsShown = true;
-                // 整页画出来了 → 说明渲染恢复正常，重建计数清零（下次崩还能再救一次）
+                // 渲染流程结束，重建计数清零（下次崩还能再救一次）
                 sRenderRebuilds = 0;
-                // 遮罩必须等首屏真正画完才撤：大谱面（100 万+ 字符的 XML）要 2~3 秒，
-                // 若在 mSheet.show() 后立刻撤，中间就是一段白屏，看着像"卡住/还在载入"。
-                // 让"正在载入曲谱"一直撑到画面真的出来。
+                // 长谱的遮罩已经在首屏行批次（onRowsDrawn）撤掉；这里只给
+                // 短谱/首屏行不足兜底，避免长时间空着。
                 showLoading(false);
                 openEntryButtons();
-                // 整页画完再恢复"阅读现场"（选段 + 光标）：提前滚会露白。
+                // 整页渲染回调这个入口也恢复一次"阅读现场"（选段 + 光标）；
+                // 首屏行入口由 openEntryButtons 兜底。提前滚会露白。
                 // ⚠ 演奏中绝不能恢复：seekToNote 会画一枚**预览胶囊**，而演奏态
                 // 已经有一枚演奏光标（金胶囊），两者并存就是用户看到的"两道光"。
                 // 试听/演奏中由 restoreSavedState() 内部跳过，但**不能因此放弃**：
                 // 试听按停后还会再触发一次恢复（见 togglePlay / onError）。
                 restoreSavedState();
-                // 这个回调**不代表**整页真的画完（真机实测它常常紧跟首屏 3ms 才来，
-                // 八次进谱只来一次，大谱面 4.6s 报完成而 DOM 还在变），
+                // 选段端点行可能还没布局，drawV2 会隐藏括号；布局完成后再补画一次。
+                refreshActiveSection();
+                // 这个回调**不代表** DOM 已经稳定（真机实测它常常紧跟首屏几毫秒才来，
+                // 八次进谱只来一次，大谱面可能报完成时 DOM 还在变），
                 // 所以不在这里动曲首光标 —— 交给 beginSettleWatch 的稳定检测。
             }
 
@@ -1563,6 +1574,11 @@ public class PlayerActivity extends Activity {
     }
 
     private void cancelSection() {
+        mSectionRefreshGen++;
+        mSectionRefreshDirty = false;
+        mSectionRefreshRetry = 0;
+        mSectionRefreshRequest = null;
+        mUi.removeCallbacks(mSectionRefreshRun);
         mSecPicking = false;
         mSecOn = false;
         mSecKeys = null;
@@ -2369,7 +2385,7 @@ public class PlayerActivity extends Activity {
     }
 
     /**
-     * 整页画完后处理"上次的阅读现场"（只做一次）。
+     * 首屏/整页渲染回调之后处理"上次的阅读现场"（只做一次）。
      *
      * 用户要求：有存档**先问**，不直接跳过去。问的是/否，带 3 秒
      * 倒计时，超时按「否」处理（= 删档，见 {@link #finishRestore(boolean)}）；
@@ -2544,9 +2560,14 @@ public class PlayerActivity extends Activity {
                     if (mResumeCursor != null) {
                         int[] c = mResumeCursor;
                         Log.i(TAG, "存档选段不可用，只恢复光标 " + c[0] + "/" + c[2] + "/" + c[1]);
-                        // mRestoring=true → placeCursorAt 不会滚视口/不解锁，
-                        // seekToNote 也不会再起一次跳转等待（beginJumpWait 里有守卫）
-                        seekToNote(c[0], c[1], c[2], true);
+                        // 目标行还没布局时只记目标，不在这里滚动/摆光标，
+                        // 避免先滚到当前文档末尾再二次跳转。
+                        mRestoreTarget = new int[]{c[0], c[2], c[1]};
+                        boolean targetDrawn = mSheet.lastDrawnMeasure() >= c[0];
+                        mRestoreScrolledForTarget = targetDrawn;
+                        if (targetDrawn) {
+                            seekToNote(c[0], c[1], c[2], true);
+                        }
                     } else {
                         placeCursorAtStart();
                     }
@@ -2564,7 +2585,12 @@ public class PlayerActivity extends Activity {
             if (mResumeCursor != null) {
                 int[] c = mResumeCursor;
                 Log.i(TAG, "载入上次光标位置 " + c[0] + "/" + c[2] + "/" + c[1]);
-                seekToNote(c[0], c[1], c[2], true);
+                mRestoreTarget = new int[]{c[0], c[2], c[1]};
+                boolean targetDrawn = mSheet.lastDrawnMeasure() >= c[0];
+                mRestoreScrolledForTarget = targetDrawn;
+                if (targetDrawn) {
+                    seekToNote(c[0], c[1], c[2], true);
+                }
                 keepCursorAlive();
                 markRestoreTargetAndPoll();
                 return;
@@ -2625,6 +2651,8 @@ public class PlayerActivity extends Activity {
     private void beginRestoring() {
         if (mRestoring) return;
         mRestoring = true;
+        mRestoreTarget = null;
+        mRestoreScrolledForTarget = false;
         // 载入框进度的起点：当前已经画到哪
         mWaitDrawnMeasure = mSheet != null ? mSheet.lastDrawnMeasure() : -1;
         // 停滞检测的起点（见 mRestorePollRun）：从"现在画到哪"开始计时
@@ -2641,9 +2669,9 @@ public class PlayerActivity extends Activity {
         mUi.postDelayed(mRestoreWatchdog, RESTORE_WATCHDOG_MS);
         // ⚠ 恢复锁的解除**必须有判据**，不是"到 N 秒就无脑放开"：低性能设备上整页
         // 还没画完时放开，用户点的谱面/拖的进度条会被后续重绘与判稳重画覆盖 ——
-        // 看着能点，其实白点。现在三条判据
-        // 都不是"纯计时"：① 目标真的上屏；② 目标行已画出来但连续 3 次判不在视口
-        // （滚动失效）；③ 已画到的小节 6 秒没动（渲染停滞）。25 秒只是最后的硬保底。
+        // 看着能点，其实白点。正常路径：① 目标行画出、滚一次后坐标可见或光标落位；
+        // ② 目标行已画出但连续 3 次判不在视口（滚动失效）；③ 已画到的小节 6 秒没动
+        // （渲染停滞）。25 秒只是最后的硬保底。
     }
 
     /**
@@ -2673,7 +2701,7 @@ public class PlayerActivity extends Activity {
             target = mRestoreTarget[0];
         }
         if (target < 0) {
-            // 冷启动：**不报进度**，一直「正在初始化曲谱…」到首屏画完撤卡。
+            // 冷启动：**不报进度**，一直「正在初始化曲谱…」到首屏行出来撤卡。
             // 试过两种分子都不合适：整曲小节数（386，跟"只等首屏"不对应、永远走不到头）、
             // 首屏行数（3 行，数字太碎、跳两下就没了）。引擎这边拿不到"首屏包含哪些小节"，
             // 索性和解析/排版并成同一句话。
@@ -2704,24 +2732,28 @@ public class PlayerActivity extends Activity {
     /**
      * 记下恢复目标并启动"等跳转"轮询。
      *
-     * 解锁条件（见 {@link #mRestoreTarget}）：目标小节真的滚到屏幕内，且随后画面
-     * 安静。轮询里目标没上屏就定期重试滚动（渲染器要等那一行的 DOM 画出来才滚得动），
-     * 上屏了就重新起一次判稳、由 onSheetSettled 收尾解锁。
+     * 解锁条件（见 {@link #mRestoreTarget}）：目标行画出后先强制滚一次，再接受
+     * 「坐标可见」或「光标已落到目标」的回执；不采信目标行尚未布局时的临时坐标。
+     * 目标行画出前不滚动（文档高度不够，会先被夹到当前末尾再二次跳转）。
      */
     private void markRestoreTargetAndPoll() {
         if (uiGone() || mSheet == null) { endRestoring(); return; }
-        int m = mSheet.lastMeasure();
-        if (m >= 0) {
-            mRestoreTarget = new int[]{m, mSheet.lastVoice(), mSheet.lastOffset()};
-        } else if (mSecStartM >= 0) {
-            mRestoreTarget = new int[]{mSecStartM, mSecStartV, mSecStartO};
-        } else {
-            mRestoreTarget = new int[]{0, 0, 0};
+        if (mRestoreTarget == null) {
+            int m = mSheet.lastMeasure();
+            if (m >= 0) {
+                mRestoreTarget = new int[]{m, mSheet.lastVoice(), mSheet.lastOffset()};
+            } else if (mSecStartM >= 0) {
+                mRestoreTarget = new int[]{mSecStartM, mSecStartV, mSecStartO};
+            } else {
+                mRestoreTarget = new int[]{0, 0, 0};
+            }
         }
         mJumpConfirmed = false;
         mRestorePollStart = android.os.SystemClock.elapsedRealtime();
         mRestoreLastScrollAttempt = 0;
-        Log.i(TAG, "恢复目标 = 第 " + AlgoEngine.get().measureNumber(mRestoreTarget[0]) + " 小节，等它真的上屏");
+        // 不在这里清 mRestoreScrolledForTarget：restoreSection / seekToNote 可能
+        // 已经在目标行可见时完成过一次滚动，下一次轮询不需要再滚一遍。
+        Log.i(TAG, "恢复目标 = 第 " + AlgoEngine.get().measureNumber(mRestoreTarget[0]) + " 小节，等它确认");
         mUi.removeCallbacks(mRestorePollRun);
         mUi.postDelayed(mRestorePollRun, RESTORE_POLL_INTERVAL_MS);
     }
@@ -2769,23 +2801,48 @@ public class PlayerActivity extends Activity {
             // 先排下一次轮询再发查询：万一 JS 回调丢了（WebView 忙到没回执），
             // 轮询也不能断，否则恢复锁就永远解不开了。
             mUi.postDelayed(mRestorePollRun, RESTORE_POLL_INTERVAL_MS);
-            mSheet.queryMeasureReady(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], vis -> {
+            // 恢复在目标行画出前不采信 y；画出后还会先强制滚一次再判。这里用
+            // afterScroll 版本兜住 wbMeasureVisible 可能返回行内 y 的情况。
+            mSheet.queryMeasureReadyAfterScroll(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], vis -> {
                 if (!mRestoring || uiGone() || mRestoreTarget == null) return;
-                if (!vis) {
+                // 目标行还没画出来时，任何"可见"判定都不可信（布局缓存里可能只有
+                // 一个临时 cell，y 会是曲首附近），也不能滚动：文档高度只到已画的行，
+                // 滚动会被夹到当前末尾，等目标画出来后再滚就会形成两段跳。
+                if (drawn < mRestoreTarget[0]) {
+                    mRestoreDrawnStuck = 0;
+                    return;
+                }
+                // 目标行画出后**先强制滚一次**，再接受可见性回执。否则渲染器可能
+                // 先返回旧的曲首坐标让流程提前解锁，而 sectionRefresh 又把
+                // 视口拉回段首，最后停在目标之外的段落。
+                if (!mRestoreScrolledForTarget) {
+                    mRestoreScrolledForTarget = true;
+                    mRestoreLastScrollAttempt = android.os.SystemClock.elapsedRealtime();
+                    Log.i(TAG, "目标行已画出，先滚到目标再判可见");
+                    mPlacingStart = true;
+                    try {
+                        placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], true);
+                    } finally {
+                        mPlacingStart = false;
+                    }
+                    return;
+                }
+                // 光标目标已写入（lastMeasure 已等于目标）但渲染器坐标仍可能给出
+                // 行内/旧值；此时不再空转补滚，按光标已落位解锁。
+                boolean cursorAtTarget = mSheet.lastMeasure() == mRestoreTarget[0];
+                if (!vis && cursorAtTarget) {
+                    Log.i(TAG, "目标行已画出且光标已落到目标，按坐标偏差解锁");
+                }
+                if (!vis && !cursorAtTarget) {
                     // 目标行**已经画出来了**，但连查 3 次都判"不在视口"：说明滚动没生效
                     // （或判定用的 zoom 与实际不符）。继续每 2 秒补滚只是空转，直接解锁。
-                    if (drawn >= mRestoreTarget[0]) {
-                        if (++mRestoreDrawnStuck >= 3) {
-                            Log.w(TAG, "目标行已画出（第 "
-                                    + AlgoEngine.get().measureNumber(mRestoreTarget[0])
-                                    + " 小节）但连续 3 次判不在视口，按滚动失效解锁");
-                            jumpConfirmedThenUnlock();
-                            return;
-                        }
-                    } else {
-                        mRestoreDrawnStuck = 0;
+                    if (++mRestoreDrawnStuck >= 3) {
+                        Log.w(TAG, "目标行已画出（第 "
+                                + AlgoEngine.get().measureNumber(mRestoreTarget[0])
+                                + " 小节）但连续 3 次判不在视口，按滚动失效解锁");
+                        jumpConfirmedThenUnlock();
+                        return;
                     }
-                    // 目标行还没画出来 / 滚动还没生效：定期重试一次滚动。
                     long t = android.os.SystemClock.elapsedRealtime();
                     if (t - mRestoreLastScrollAttempt >= RESTORE_SCROLL_RETRY_MS) {
                         mRestoreLastScrollAttempt = t;
@@ -2803,7 +2860,7 @@ public class PlayerActivity extends Activity {
                 // 不等跳转后的"画面安静"：下方未画的行是往下追加，不会移动
                 // 已经画好的行，光标位置不会漂；判稳兜底（mForcePlaceRun）保留，
                 // 只负责重画，不承担解锁。
-                Log.i(TAG, "恢复目标（第 " + AlgoEngine.get().measureNumber(mRestoreTarget[0]) + " 小节）已滚到屏幕内，解锁");
+                Log.i(TAG, "恢复目标（第 " + AlgoEngine.get().measureNumber(mRestoreTarget[0]) + " 小节）已确认（坐标或光标落位），解锁");
                 mJumpConfirmed = true;
                 mUi.removeCallbacks(mRestorePollRun);
                 mUi.removeCallbacks(mForcePlaceRun);
@@ -2813,23 +2870,27 @@ public class PlayerActivity extends Activity {
                 } finally {
                     mPlacingStart = false;
                 }
+                refreshActiveSection();
                 endRestoring();
             });
         }
     };
 
-    /** 跳转兜底收尾：重画一次光标并解除恢复锁（判稳回调迟迟不来时用）。 */
+    /** 恢复/跳转兜底收尾：重画一次光标并解除恢复锁（超时、渲染停滞或判稳回调不来时用）。 */
     private void jumpConfirmedThenUnlock() {
         mUi.removeCallbacks(mRestorePollRun);
         mJumpConfirmed = true;
         if (mRestoreTarget != null) {
             mPlacingStart = true;
             try {
-                placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], true);
+                // 目标还没布局时只重画、不滚动，避免把视口夹到当前文档末尾。
+                boolean targetDrawn = mSheet.lastDrawnMeasure() >= mRestoreTarget[0];
+                placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], targetDrawn);
             } finally {
                 mPlacingStart = false;
             }
         }
+        refreshActiveSection();
         endRestoring();
     }
 
@@ -2851,15 +2912,17 @@ public class PlayerActivity extends Activity {
     }
 
     /**
-     * 用户拖进度条/跳到尚未渲染的位置后调用：先等一小会儿，确认目标没上屏就
-     * 亮出「正在准备第 x 小节…」卡片，直到那一行真的画出来（或超时）。
+     * 用户拖进度条 / 跳到曲首曲末等需要把目标滚进画面的跳转后调用：先等一小会儿，
+     * 确认目标没上屏就亮出「正在准备第 x 小节…」卡片，直到那一行真的画出来（或超时）。
      *
      * @param backM/backV/backO 取消时回到的位置（发起跳转前光标所在处）
      */
     private void beginJumpWait(int measure, int voice, int offset,
                                int backM, int backV, int backO) {
         if (mRestoring || uiGone() || mSheet == null) return;
+        markSectionRefreshDirty();
         mJumpTarget = new int[]{measure, voice, offset};
+        mSheet.setRenderBoost(true);
         mJumpBackMeasure = backM;
         mJumpBackVoice = backV;
         mJumpBackOffset = backO;
@@ -2893,7 +2956,8 @@ public class PlayerActivity extends Activity {
                 return;
             }
             // 800ms 一次：每次查询都是一次 JS 往返，渲染期间太密会和逐行绘制抢线程，
-            // 反而让"目标行画出来"更慢（实测 400ms 轮询把整页拖长了几秒）。
+            // 反而让"目标行画出来"更慢（实测 400ms 轮询把整页拖长了几秒）。行批次
+            // 里另有目标行到达后的提前确认，不能把轮询也加密。
             mUi.postDelayed(this, 800);
             mSheet.queryMeasureReady(t[0], t[1], t[2], vis -> {
                 // 身份校验：queryMeasureReady 的回调是异步的，**已经发出的查询
@@ -2925,6 +2989,7 @@ public class PlayerActivity extends Activity {
     private void endJumpWait() {
         if (mJumpTarget == null) return;
         mJumpTarget = null;
+        if (mSheet != null) mSheet.setRenderBoost(false);
         mWaitDrawnMeasure = -1;
         mUi.removeCallbacks(mJumpShowRun);
         mUi.removeCallbacks(mJumpPollRun);
@@ -2932,6 +2997,9 @@ public class PlayerActivity extends Activity {
         if (uiGone()) return;
         setWaitText(WAIT_INIT_TEXT);   // 下次显示载入框时由 updateWaitText 重新填
         showLoading(false);
+        // 普通远跳转结束（目标上屏或超时）后也可能刚重排过视口；先补画一次，
+        // 端点仍没布局时还有整页渲染 / 判稳回调兜底。
+        refreshActiveSection();
     }
 
     /**
@@ -2961,7 +3029,7 @@ public class PlayerActivity extends Activity {
      * ⚠ 点「恢复」的那一刻 finishRestore(true) 就 seekToNote / restoreSection 了，
      * 载入卡片只是在"等目标小节画出来"。所以取消时若只撤卡片 + 删档，
      * 光标、播放头、进度条、视口仍停在存档位置；更糟的是 keepCursorAlive()
-     * 排的判稳重画里记的也是恢复目标，整页画完会把光标再画回上次进度。
+     * 排的判稳重画里记的也是恢复目标，判稳后会把光标再画回上次进度。
      * 与 cancelJumpWait() 对称：取消跳转会回到发起前的位置，取消恢复要回曲首。
      */
     private void cancelRestoreWait() {
@@ -3086,6 +3154,7 @@ public class PlayerActivity extends Activity {
     /** JS 判定画面已稳定（或 20 秒封顶）→ 原地重画一次光标，随后放开页面。 */
     private void onSheetSettled() {
         flushPlaceAtStart();
+        refreshActiveSection();
         // 恢复流程里，只有"跳转已确认"之后的判稳才撤卡片；
         // 判稳 20s 封顶先到、目标还没上屏时，卡片必须继续留着（等轮询重试滚动）。
         if (mRestoreTarget == null || mJumpConfirmed) endRestoring();
@@ -3099,7 +3168,7 @@ public class PlayerActivity extends Activity {
         // 恢复流程里目标还没上屏：不能撤卡片（撤了用户就会点在空白/旧位置上），
         // 让恢复轮询继续重试滚动，跳转确认后再解锁。
         if (mRestoreTarget != null && !mJumpConfirmed) {
-            Log.i(TAG, "恢复目标还没上屏，继续等轮询重试滚动");
+            Log.i(TAG, "恢复目标还没确认，继续等轮询重试滚动");
             mUi.postDelayed(mForcePlaceRun, JUMP_QUIET_FALLBACK_MS);
             return;
         }
@@ -3128,9 +3197,9 @@ public class PlayerActivity extends Activity {
             mPlacingStart = true;   // 这是程序重画，不能让 placeCursorAt 的解锁逻辑打断
             try {
                 // ⚠ 这里**永远不滚视口**：恢复目标在解锁那一刻
-                // 已经由 mRestorePollRun 的 placeCursorAt(..., true) 滚到位，整页画完
+                // 已经由 mRestorePollRun 的 placeCursorAt(..., true) 滚到位，判稳后
                 // 再滚一次会把用户自己滚过的谱面抢回去。只重画光标（带 wb_no_scroll）。
-                // 实测第 303 / 384 小节不滚也稳定。
+                // 远段目标实测不滚也稳定；这里只重画光标，不再滚一次。
                 placeCursorAt(m, mSheet.lastVoice(), mSheet.lastOffset(), false);
             } finally {
                 mPlacingStart = false;
@@ -3194,8 +3263,8 @@ public class PlayerActivity extends Activity {
     }
 
     /**
-     * 恢复上次的选段：重画左右括号（段内音符集合由渲染器 confirmSelection 重算），
-     * 并把光标/播放头放回上次的位置。
+     * 恢复上次的选段：重画左右括号；段内音符集合先由渲染器 confirmSelection 上报，
+     * 端点行晚布局时再由 sectionRefresh 补算；并把光标/播放头放回上次的位置。
      *
      * 定位优先用上次的光标记（{@code cursor}），只有它不在段内（或无记录）时才回段首 ——
      * 选段只约束"能播的范围"，不约束"从哪儿开始练"。之后光标还能在段内自由移动，
@@ -3224,6 +3293,7 @@ public class PlayerActivity extends Activity {
         mSecEndV = ev;
         mSecOn = true;
         mSecPicking = false;
+        markSectionRefreshDirty();
         mSecKeys = null;      // 等渲染器 onSectionKeys 回调重新填
         mSectionBtn.setState("ic_sheet_section_off.png", "取消选段");
         setSectionPickingUi(false);
@@ -3231,17 +3301,99 @@ public class PlayerActivity extends Activity {
         mSheet.sectionBegin(sm, sv, so);
         mSheet.sectionEnd(em, ev, eo);
 
-        // 定位点：上次光标在段内就用它，否则回段首
+        // 定位点：上次光标在段内就用它，否则回段首。
+        // 目标行还没布局时不要先发起滚动：此时文档高度只到已画的行，滚动会被
+        // 夹到当前末尾（长谱表现为先跳到目标前的某一截，再跳回目标）。
         int tm = sm, to = so, tv = sv;
         if (cursor != null && cursor[0] >= sm && cursor[0] <= em) {
             tm = cursor[0];
             to = cursor[1];
             tv = cursor[2];
         }
-        placeCursorAt(tm, tv, to, true);
+        boolean targetDrawn = mSheet.lastDrawnMeasure() >= tm;
+        // 先记恢复目标：目标行还没布局时不能发 moveCursor（moveCursor 本身也带
+        // 一次滚动，会把视口夹到当前文档末尾）。等行画出来再由轮询滚过去。
+        mRestoreTarget = new int[]{tm, tv, to};
+        mRestoreScrolledForTarget = targetDrawn;
+        if (targetDrawn) placeCursorAt(tm, tv, to, true);
         Log.i(TAG, "恢复选段 " + sm + "/" + sv + "/" + so + " -> " + em + "/" + ev + "/" + eo
                 + "，光标回到 " + tm + "/" + tv + "/" + to);
         return true;
+    }
+
+    private boolean mSectionRefreshDirty;
+    /** 连续 deferred 的次数；到上限就停止周期重试，只等渲染事件补偿 */
+    private int mSectionRefreshRetry;
+    private long mSectionRefreshGen;
+    private Object mSectionRefreshRequest;
+    private final Runnable mSectionRefreshRun = this::refreshActiveSection;
+
+    private boolean hasSectionMarks() {
+        return mSecStartM >= 0 && (mSecOn || mSecPicking);
+    }
+
+    /** 新跳转或存档恢复会使现有括号依赖新的布局状态。 */
+    private void markSectionRefreshDirty() {
+        if (!hasSectionMarks()) return;
+        mSectionRefreshDirty = true;
+        mSectionRefreshGen++;
+    }
+
+    /**
+     * 状态驱动的选段补画：成功后，后续整页渲染/判稳事件不再重复 drawV2；
+     * 端点未布局时由 deferred 回执安排重试，外部渲染事件可让重试提前执行。
+     * empty 表示 JS 控制器端点已丢，重下发端点而不是周期空转。
+     * 请求身份隔离旧回执，选段代际防止旧结果清除新选段的 dirty。
+     */
+    private void refreshActiveSection() {
+        if (uiGone() || mSheet == null || !mSectionRefreshDirty || !hasSectionMarks()
+                || mSectionRefreshRequest != null) return;
+        mUi.removeCallbacks(mSectionRefreshRun);
+        final long gen = mSectionRefreshGen;
+        final Object request = new Object();
+        mSectionRefreshRequest = request;
+        Log.i(TAG, "重画选段 " + mSecStartM + "/" + mSecStartV + "/" + mSecStartO
+                + " -> " + mSecEndM + "/" + mSecEndV + "/" + mSecEndO);
+        mSheet.sectionRefresh(v -> {
+            if (mSectionRefreshRequest != request) return;
+            mSectionRefreshRequest = null;
+            if (uiGone()) return;
+            if (gen != mSectionRefreshGen) {
+                refreshActiveSection();
+                return;
+            }
+            boolean drawn = v != null && v.startsWith("\"drawn(");
+            boolean deferred = v != null && v.startsWith("\"deferred(");
+            boolean empty = v != null && v.startsWith("\"empty(");
+            if (drawn) {
+                mSectionRefreshDirty = false;
+                mSectionRefreshRetry = 0;
+                mUi.removeCallbacks(mSectionRefreshRun);
+            } else if (empty) {
+                mSectionRefreshRetry = 0;
+                // 控制器端点已经丢了，sectionRefresh 只画不设点，再排周期重试也
+                // 恢复不了。重下发一次端点；之后仍等渲染/判稳事件补画，不空转。
+                Log.w(TAG, "选段端点丢失，重下发 " + mSecStartM + "/" + mSecStartV + "/" + mSecStartO
+                        + " -> " + mSecEndM + "/" + mSecEndV + "/" + mSecEndO);
+                if (mSecStartM >= 0) mSheet.sectionBegin(mSecStartM, mSecStartV, mSecStartO);
+                if (mSecEndM >= 0) mSheet.sectionEnd(mSecEndM, mSecEndV, mSecEndO);
+                mSectionRefreshDirty = true;
+            } else if (deferred && hasSectionMarks()) {
+                if (++mSectionRefreshRetry > 5) {
+                    // 端点行迟迟不布局（极端情况）时别无限每 800ms 调一次 JS：
+                    // 保留 dirty，等下一次渲染/判稳事件再来。
+                    Log.w(TAG, "选段补画连续 " + mSectionRefreshRetry
+                            + " 次仍 deferred，停止周期重试");
+                    mSectionRefreshRetry = 0;
+                    return;
+                }
+                mSectionRefreshDirty = true;
+                mUi.postDelayed(mSectionRefreshRun, 800);
+            } else {
+                mSectionRefreshRetry = 0;
+            }
+            // error / missing 保留 dirty，等下一次渲染事件补偿，不做固定周期重试。
+        });
     }
 
     /**
@@ -3796,12 +3948,20 @@ public class PlayerActivity extends Activity {
      *
      * 直接查渲染器给的「段内音符集合」—— 它按真实时长算出，跨声部天然正确，
      * 不再需要拿 offset 去猜（offset 只是声部内序号，左右手各编各的，比不了）。
-     * 集合还没到（刚选完、渲染器还没回）时一律放行，避免误挡。
+     * 集合还没到（刚选完、渲染器还没回）或为空集时一律放行，避免误挡；
+     * 起终点本身也单独放行，防集合暂时不完整。
      */
     private boolean outsideSection(int measure, int offset, int voice) {
         if (!mSecOn || mSecStartM < 0) return false;
-        if (mSecKeys == null) return false;
-        return !mSecKeys.contains(sectionKey(measure, offset, voice));
+        // 空集和“还没收到”一样处理：恢复存档时 sectionEnd 可能早于布局，
+        // 首次上报为空集，不能把段内音符全部判成段外。
+        if (mSecKeys == null || mSecKeys.isEmpty()) return false;
+        String key = sectionKey(measure, offset, voice);
+        if (mSecKeys.contains(key)) return false;
+        // 集合即使暂时不完整，起终点本身也一定属于选段；端点不挡。
+        if (measure == mSecStartM && offset == mSecStartO && voice == mSecStartV) return false;
+        if (measure == mSecEndM && offset == mSecEndO && voice == mSecEndV) return false;
+        return true;
     }
 
     /** 段内音符集合的 key：measure|offset|voice（与渲染器上报的格式一致）。 */
@@ -4080,7 +4240,7 @@ public class PlayerActivity extends Activity {
                 // 打开即记一次「最近打开」（本地时间戳），曲库页按它倒序排
                 if (sheetUuid != null) store.touch(sheetUuid);
 
-                // 上次退出时的光标位置：首屏画完后自动定位过去（见 restoreSavedCursor）。
+                // 上次退出时的光标位置：首屏/整页渲染回调后自动定位过去（见 restoreSavedState）。
                 // demo/演示入口（startm / autotrial / selffeed）不恢复，避免盖掉调试指定的位置。
                 int[] cur = null;
                 int[] sec = null;
@@ -4188,11 +4348,11 @@ public class PlayerActivity extends Activity {
                 });
                 Log.i(TAG, "启动耗时：谱面上屏 " + (SystemClock.elapsedRealtime() - t0) + "ms");
 
-                // 兜底：渲染回调万一没来（谱面异常），10 秒后必须把遮罩撤掉、
-                // 按钮放开，否则用户就一直卡在"正在载入曲谱"上。
+                // 兜底：首屏行和整页回调都没来（谱面异常）时，10 秒后撤掉遮罩、
+                // 放开按钮，否则用户一直卡在"正在载入曲谱"。
                 mUi.postDelayed(() -> {
-                    if (mRendered) return;
-                    Log.w(TAG, "渲染回调超时，强制撤掉加载遮罩");
+                    if (mRendered || mFirstRowsShown || uiGone()) return;
+                    Log.w(TAG, "首屏渲染回调超时，强制撤掉加载遮罩");
                     showLoading(false);
                     openEntryButtons();
                     // 曲首光标**不在这里落笔**：大谱面 10 秒时往往还在画，这时画上去

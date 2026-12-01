@@ -40,9 +40,37 @@ PATCHES = [
      '!o&&u.GlobalState.shareInstance.lastTouchActiveDate'
      '&&+new Date-u.GlobalState.shareInstance.lastTouchActiveDate'
      '<1e3*u.GlobalState.shareInstance.doNotScrollAfterTouchActiveSecond', 2),
+    ('视口裁剪',
+     'js',
+     'displayController.measuresRowInViewPort(this)||!0', 1),
+    ('画布 resize',
+     'js',
+     'this.renderer.resize(this.svgSize.width,this.svgSize.height),'
+     'this.context.scale(f.scale,f.scale),this.onSizeChangeCallbacks', 1),
+    ('画布末行精确尺寸',
+     'js',
+     'A.prototype.setMusicSheetViewSize=function(e){this.musicSheetView.adjustSize(e)}', 1),
+    ('谱面顶部缓存',
+     'js',
+     'o.prototype.measuresRowInViewPort=function(e){var t,'
+     'n=document.body.getBoundingClientRect().top,n=l.MusicScoreController.shareInstance.'
+     'musicSheetView.element.getBoundingClientRect().top-n,r=window.scrollY', 1),
     ('渲染调度 setTimeout',
      'js',
      'O="undefined"!=typeof MessageChannel?new MessageChannel:null,I=[]', 1),
+    ('渲染调度局部变量',
+     'js',
+     'var n,r,o,i=this;', 1),
+    ('渲染调度固定元素上限',
+     'js',
+     'for(n=0;!this.genneratorController.isDone&&n<10;)', 1),
+    ('常规渲染日志跨桥',
+     'js',
+     'function B(e){console.log("SheetShowJS: "+e)', 1),
+    ('常规 Logger 控制台日志',
+     'js',
+     'r.logger=function(e){return console.log(e)},'
+     'r.loggerD=function(e){return console.log(e)}', 1),
     ('分批绘制回调',
      'js',
      'F.MusicScoreController.shareInstance.setFinishDrawHandler(function(){'

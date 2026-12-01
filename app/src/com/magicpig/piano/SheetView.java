@@ -167,6 +167,11 @@ public class SheetView extends WebView {
     private int mSeq = 0;
     /** 已销毁：之后任何 JS 调用都直接丢弃（喂音频线程比 Activity 活得久） */
     private volatile boolean mDestroyed;
+    /**
+     * 渲染器完整日志开关。默认关闭：长谱的逐行/逐元素日志会把 WebView、Binder
+     * 和 UI 线程一起拖慢。调试会话打开它，页面就绪和重建时都会重新注入。
+     */
+    private boolean mRenderDebug;
     /** 行批次日志的起始时刻（仅诊断用，0 = 本次还没打过） */
     private long mRowLogT0;
     /** 渲染器已经画到的小节索引（0-based，-1 = 一批都还没画完） */
@@ -176,8 +181,8 @@ public class SheetView extends WebView {
      *
      * ⚠ 兜底值必须是 {@link #mExpectedZoom}（我们自己下发给 initPage 的那个），
      * **不能是 1.0**：回执万一没带 current_zoom / 解析失败，用 1.0 会让
-     * `queryMeasureReady` 里 `y * zoom` 放大 2 倍多，目标小节永远判"不在视口"，
-     * 恢复流程就会一直等到超时才解锁。
+     * `queryMeasureReady` 里 `y * zoom` 放大 2 倍多，目标小节会一直判"不在视口"，
+     * 恢复只能等光标落位或超时兜底，跳转也会久等。
      */
     private double mSheetZoom = 1.0;
     /** 最近一次下发给渲染器的 zoom（initPage 里算出来的），给上面的兜底用 */
@@ -237,6 +242,15 @@ public class SheetView extends WebView {
         setup();
     }
 
+    /**
+     * 打开渲染器完整日志（逐行/逐元素）。仅用于排障：正常运行时日志会明显拖慢长谱。
+     * 页面已就绪时立即生效，未就绪则等 onPageFinished。
+     */
+    public void setRenderDebug(boolean on) {
+        mRenderDebug = on;
+        if (on) evaluateJavascript("window.__wbRenderDebug=true", null);
+    }
+
     private void setup() {
         getSettings().setJavaScriptEnabled(true);
         getSettings().setDomStorageEnabled(true);
@@ -246,6 +260,10 @@ public class SheetView extends WebView {
             @Override
             public void onPageFinished(WebView view, String url) {
                 mPageReady = true;
+                // 页面重建（渲染进程被回收）后 window 上的开关会丢，这里按字段重注入
+                if (mRenderDebug) {
+                    view.evaluateJavascript("window.__wbRenderDebug=true", null);
+                }
                 // ⚠ 不能在 onPageFinished 里**无条件** sendInitPage()：show() 往往还没
                 // 被调用（页面就绪早于谱面数据准备好），此时 mQueuedTitle 还是 null →
                 // 给渲染器的 name 是空串 → `e.name || isMagicMode` 为假 →
@@ -435,31 +453,113 @@ public class SheetView extends WebView {
             missed.add("自动滚动冻结");
         }
 
-        // ---- 补丁：逐行绘制改用 setTimeout 调度，给外部 JS 注入留缝隙 ----
-        // 渲染器的 deepTraversal 用 MessageChannel 把"画下一批"排成高优先级宏任务：
+        // ---- 补丁：恢复逐行视口裁剪 ----
+        // 每行绘制后只保留视口附近的 SVG 组；其余行仍保留布局与缓存，滚动到附近时
+        // DisplayController 会把同一个组重新挂回。||!0 会让所有行恒为可见，
+        // 长谱因此持续扩大参与渲染的 DOM。渲染器的 showFullyScore 字段仍会被
+        // setNeedDisplay 读取，但本 App 没有把它置 true 的入口。
+        String rowCullKey = "displayController.measuresRowInViewPort(this)||!0";
+        if (app.contains(rowCullKey)) {
+            app = app.replace(rowCullKey, "displayController.measuresRowInViewPort(this)");
+            Log.i(TAG, "视口裁剪补丁已应用（只挂载视口附近谱行）");
+        } else {
+            Log.w(TAG, "视口裁剪补丁未命中（JS 结构变了？）");
+            missed.add("视口裁剪");
+        }
+
+        // ---- 补丁：按 1024 单位批量放大画布，缓存谱面文档顶部 ----
+        // 每行都重写 SVG width/height/viewBox 会反复触发布局。绘制期间高度按 1024
+        // 单位增长，绘制结束时强制写入精确尺寸；svgSize 始终保留精确值。
+        // 谱面相对文档的 top 只在首次绘制时算一次。本 App 的 header_height 固定为 0，
+        // 同一页内不重排；若以后允许改 header 高度，这里需要让缓存失效。
+        String resizeKey = "this.renderer.resize(this.svgSize.width,this.svgSize.height),"
+                + "this.context.scale(f.scale,f.scale),this.onSizeChangeCallbacks";
+        String finalSizeKey = "A.prototype.setMusicSheetViewSize=function(e){"
+                + "this.musicSheetView.adjustSize(e)}";
+        String rowViewportKey = "o.prototype.measuresRowInViewPort=function(e){var t,"
+                + "n=document.body.getBoundingClientRect().top,n=l.MusicScoreController.shareInstance."
+                + "musicSheetView.element.getBoundingClientRect().top-n,r=window.scrollY";
+        if (app.contains(resizeKey) && app.contains(finalSizeKey) && app.contains(rowViewportKey)) {
+            app = app.replace(finalSizeKey,
+                    "A.prototype.setMusicSheetViewSize=function(e){"
+                            + "this.genneratorController&&this.genneratorController.isDone"
+                            + "&&(this.musicSheetView.__wbForceSize=true),"
+                            + "this.musicSheetView.adjustSize(e)}");
+            app = app.replace(resizeKey,
+                    "(null==this.__wbDomHeight||this.__wbForceSize"
+                            + "||this.__wbDomWidth!==this.svgSize.width"
+                            + "||Math.abs(this.svgSize.height-this.__wbDomHeight)>=1024)&&("
+                            + "this.renderer.resize(this.svgSize.width,this.svgSize.height),"
+                            + "this.context.scale(f.scale,f.scale),"
+                            + "this.__wbDomWidth=this.svgSize.width,"
+                            + "this.__wbDomHeight=this.svgSize.height,this.__wbForceSize=false),"
+                            + "this.onSizeChangeCallbacks");
+            app = app.replace(rowViewportKey,
+                    "o.prototype.measuresRowInViewPort=function(e){var t,"
+                            + "n=this.__wbSheetTop;"
+                            + "if(null==n){n=this.__wbSheetTop=l.MusicScoreController.shareInstance."
+                            + "musicSheetView.element.getBoundingClientRect().top"
+                            + "-document.body.getBoundingClientRect().top;}var r=window.scrollY");
+            Log.i(TAG, "画布布局补丁已应用（1024 单位批量 resize + 缓存谱面顶部）");
+        } else {
+            Log.w(TAG, "画布布局补丁未命中（JS 结构变了？）");
+            if (!app.contains(resizeKey)) missed.add("画布 resize");
+            if (!app.contains(finalSizeKey)) missed.add("画布末行精确尺寸");
+            if (!app.contains(rowViewportKey)) missed.add("谱面顶部缓存");
+        }
+
+        // ---- 补丁：deep traversal 按时间片绘制，兼顾响应与长谱吞吐 ----
+        // deepTraversal 每轮至少处理 10 个 XML 元素，用 MessageChannel 排下一轮：
         //   O ? (I.push(t), O.port2.postMessage(null)) : setTimeout(t, 0)
-        // Chromium 里 MessageChannel 的任务会不断插队，evaluateJavascript 被饿死 ——
-        // 长曲（保卫黄河 386 小节）实测：点谱面 Java 立即收到，`moveCursor2` 到 JS
-        // 执行却排了 **2.67 秒**，用户看到"进度变了、光标不动"。
-        // 把 O 置空就自动走 setTimeout(t,0) 分支：浏览器会在任务之间处理其它任务，
-        // 注入的 JS 能插队（代价是每轮多 4ms 定时器间隔，整页会慢 1~2 秒，可接受）。
-        // 保留 MessageChannel 写法，只是不创建实例；I/O 队列在 O=null 时不会被用。
+        // 补丁把 O 置空走 setTimeout，并让每轮在至少 10 个元素后跑满 8ms 才让出；
+        // 跳转等待期间放宽到 128ms。单轮因此可能远多于 10 个；每片结束仍会让出，
+        // 载入卡和取消按钮在原生层，不受 WebView 时间片影响。
         String mcSchedKey = "O=\"undefined\"!=typeof MessageChannel"
                 + "?new MessageChannel:null,I=[]";
-        if (app.contains(mcSchedKey)) {
+        String mcLocalsKey = "var n,r,o,i=this;";
+        String mcLoopKey = "for(n=0;!this.genneratorController.isDone&&n<10;)";
+        if (app.contains(mcSchedKey) && app.contains(mcLocalsKey) && app.contains(mcLoopKey)) {
             app = app.replace(mcSchedKey, "O=null,I=[]");
-            Log.i(TAG, "渲染调度补丁已应用（MessageChannel → setTimeout，交互 JS 可插队）");
+            app = app.replace(mcLocalsKey, "var n,r,o,i=this,a=0;");
+            app = app.replace(mcLoopKey,
+                    "for(n=0,a=performance.now();!this.genneratorController.isDone"
+                            + "&&(n<10||performance.now()-a<(window.__wbRenderBoost?128:8));)");
+            Log.i(TAG, "渲染调度补丁已应用（8ms 交互 / 128ms 跳转时间片）");
         } else {
             Log.w(TAG, "渲染调度补丁未命中（JS 结构变了？）");
             missed.add("渲染调度");
         }
 
+        // ---- 补丁：常规渲染日志不进入 console / 跨桥，错误仍保留 ----
+        // 渲染器的 B() 默认同时 console.log 并发送 jsLog；Logger 则直接 console.log。
+        // 长谱逐元素/逐行日志因此反复占用 WebView、Binder 和 UI 线程。完整日志由
+        // 调试会话打开（{@link #setRenderDebug} → window.__wbRenderDebug），常规运行静默。
+        // 非调试态仍保留错误 console：消息里带 error/failed/failure/exception/fatal/crash
+        // 的走 console.error，其余直接丢弃。
+        String renderLogKey = "function B(e){console.log(\"SheetShowJS: \"+e)";
+        String loggerKey = "r.logger=function(e){return console.log(e)},"
+                + "r.loggerD=function(e){return console.log(e)}";
+        if (app.contains(renderLogKey) && app.contains(loggerKey)) {
+            app = app.replace(renderLogKey,
+                    "function B(e){if(!window.__wbRenderDebug){var s=String(e);"
+                            + "if(!/\\b(?:error|failed|failure|exception|fatal|crash)\\b/i.test(s))return;"
+                            + "console.error('SheetShowJS: '+s);return;}"
+                            + "console.log(\"SheetShowJS: \"+e)");
+            app = app.replace(loggerKey,
+                    "r.logger=function(e){window.__wbRenderDebug&&console.log(e)},"
+                            + "r.loggerD=function(e){window.__wbRenderDebug&&console.log(e)}");
+            Log.i(TAG, "渲染日志补丁已应用（常规日志不进入 console / 跨桥）");
+        } else {
+            Log.w(TAG, "渲染日志补丁未命中（JS 结构变了？）");
+            if (!app.contains(renderLogKey)) missed.add("渲染日志 B");
+            if (!app.contains(loggerKey)) missed.add("渲染日志 Logger");
+        }
+
         // ---- 补丁：把"每批行画完"转发给 Java ----
-        // 渲染器是分批发行的（一行或多行一批），整页画完要 onSheetOverallLoaded；
-        // 335 万字符的谱面（李斯特超技 4）整页要 7 秒多，但**首屏那几行**一秒内就出来了。
-        // 原版观感快，就是因为它不等整页。这里借 MusicScoreController 现成的
-        // addOnDrawMeasuresRowListener 把批次数抛给 Java（P 在这个作用域就是 bridge），
-        // 让加载遮罩能在首屏可见时立刻撤掉。
+        // 渲染器分批发行；onSheetOverallLoaded 不能当"整页画完"的可靠判据，
+        // 首屏只需最初几行。
+        // 这里借 MusicScoreController 现成的 addOnDrawMeasuresRowListener 把批次数抛给
+        // Java（P 在这个作用域就是 bridge），让加载遮罩能在首屏可见时立刻撤掉。
         // 回调参数 (e,t)：e = 这一批的小节 XML id 数组，t = 行序号（0-based）。
         // 顺手把这批最后一小节反查成索引一起报上去 —— 载入框靠它显示
         // 「正在准备第 当前/目标 小节…」，只有一个不动的目标号用户看不出在不在动。
@@ -473,8 +573,25 @@ public class SheetView extends WebView {
             app = app.replace(drawHook,
                     // 把 bundle 作用域里的 P（jsbridge）暴露到全局：我们用
                     // safeEval 注入的脚本跑在全局作用域，直接写 P 会 ReferenceError，
-                    // 回调静默丢掉。
+                    // 回调静默丢掉。顺手暴露选段重绘：恢复存档时目标行还没布局，
+                    // drawV2 会隐藏括号，布局完成后只重画、不重设区间，并补算段内音符集合。
                     "window.__wbCallHandler=function(a,d){try{P.callHandler(a,d);}catch(x){}},"
+                            + "window.__wbSectionRedraw=function(){try{var c=Z.MagicCustomSectionController."
+                            + "shareInstance,b=c.beginNotePosition,e=c.endNotePosition,"
+                            + "p=D.VexFlowCache.getPart(\"P1\"),q=function(x){if(!x)return 'none';try{"
+                            + "var n=p.getChordContainerContextByNotePosition(x);"
+                            + "if(!n||!n.measureCell)return 'missing';"
+                            + "return n.isMulRestMeasure||(n.chordContainer&&n.chordContainer.vfNote())"
+                            + "?'ready':'missing'}catch(y){return 'missing'}},bs=q(b),es=q(e);"
+                            + "if(!b&&!e)return 'empty(begin=none,end=none)';"
+                            + "if('missing'===bs||'missing'===es)"
+                            + "return 'deferred(begin='+bs+',end='+es+')';"
+                            + "c.setShow(!0),c.drawV2();"
+                            // 端点行刚布局完时补算一次段内音符集合：恢复存档时
+                            // sectionEnd 可能早于布局，首次 collectSectionKeys 只拿到空集。
+                            + "try{if('ready'===bs&&'ready'===es)N.collectSectionKeys(b,e);}catch(z){}"
+                            + "return 'drawn(begin='+bs+',end='+es+')'}"
+                            + "catch(x){return 'error:'+String(x)}},"
                             + "F.MusicScoreController.shareInstance.addOnDrawMeasuresRowListener("
                             + rowsHook + "),"
                             + drawHook);
@@ -711,8 +828,8 @@ public class SheetView extends WebView {
         // 它们执行时虽然会被 safeEval 的 mDestroyed 挡掉，但没必要再排一趟主线程；
         // 而且这些 lambda 捕获了本 View，清掉能更早断开引用。
         mUi.removeCallbacksAndMessages(null);
-        // 大字符串必须在这里断开：mHtml 是整份渲染器 bundle（页面 HTML，几百 KB），
-        // mQueuedXml 是一首曲子的完整 MusicXML（大曲子 1~2MB）。本 View 被 Activity
+        // 大字符串必须在这里断开：mHtml 是整份内联渲染器页面（约 1.6 MB），
+        // mQueuedXml 是一首曲子的完整 MusicXML（大曲子可达数 MB）。本 View 被 Activity
         // 通过 mSheet 引用着，直到 Activity 彻底回收才可能释放 —— 而 destroy() 之后
         // 它们**永远用不到了**（mDestroyed 为 true，send/initPage 全部早退）。
         // 不清就是"关掉页面还在替一首曲子留两份副本"。
@@ -865,7 +982,7 @@ public class SheetView extends WebView {
             }
             p.put("zoom", zoom);
             // 记下"我们请求的 zoom"：drawSheet 回执没带 current_zoom 时用它兜底
-            // （用 1.0 会让可见性判定整体放大，恢复永远等不到目标上屏）
+            // （用 1.0 会让可见性判定整体放大，目标小节很难通过坐标判据）
             mExpectedZoom = zoom;
             Log.i(TAG, "谱面缩放：曲谱区 " + Math.round(scoreCssH)
                     + " CSS（" + (hPx > 0 ? "实测" : "兜底") + "） → zoom "
@@ -931,6 +1048,23 @@ public class SheetView extends WebView {
     }
 
     /**
+     * 只重画控制器里已有的选段括号：不重设起终点、不确认、不碰 native 区间。
+     *
+     * 端点行还没布局时，drawV2 取不到音符上下文会隐藏括号；
+     * 布局完成 / 跳转目标上屏 / 画面判稳后再调一次，把括号补回来。
+     * 端点已布局时顺带补算一次段内音符集合：恢复存档时 sectionEnd 可能
+     * 早于布局，首次 collectSectionKeys 只拿到空集。
+     */
+    public void sectionRefresh(java.util.function.Consumer<String> cb) {
+        safeEval("(function(){return window.__wbSectionRedraw"
+                + "?window.__wbSectionRedraw():'missing'})()",
+                v -> {
+                    Log.i(TAG, "sectionRefresh -> " + v);
+                    if (cb != null) cb.accept(v);
+                });
+    }
+
+    /**
      * 取消选段：只把两个括号藏起来 + 清掉内部记录，**不重绘**。
      *
      * 整页重绘会重排谱面、滚回曲首；drawV2 只画不擦，控制器本身有
@@ -969,16 +1103,22 @@ public class SheetView extends WebView {
         return mLastDrawnMeasure;
     }
 
+    /** 跳转等待期间提高渲染时间片；结束或取消后恢复 8ms 交互优先。 */
+    public void setRenderBoost(boolean on) {
+        safeEval("window.__wbRenderBoost=" + (on ? "1" : "0"));
+    }
+
     /**
-     * 目标小节是否「已经画出来**并且**真的滚到了屏幕里」。
+     * 目标小节是否「渲染器能定位到，并且坐标落在视口内」。
      *
-     * ⚠ 恢复解锁必须用这个，不能用 {@link #queryMeasureVisible}：后者的 JS 里
-     * `vis = !pos || (y 在视口内)` —— 定位不到节点（那一行还没画出来）时返回
-     * **true**，那是给播放跟随兜底的语义；拿它判"恢复完成"会在目标行还不存在时
+     * ⚠ 跳转提前确认用这个；恢复强制滚动后用 {@link #queryMeasureReadyAfterScroll}。
+     * 两者都不能用 {@link #queryMeasureVisible}：后者的 JS 里
+     * `vis = !pos || (y 在视口内)` —— 定位不到节点（那一行还没布局/还没画出来）时
+     * 返回 **true**，那是给播放跟随兜底的语义；拿它判"恢复完成"会在目标行还不存在时
      * 提前解锁，用户看到的还是曲首。
-     * 这里的判据：`y >= 0`（渲染器找到了这颗音的位置，说明那行已画）且
-     * `y ∈ [scrollY, scrollY+innerHeight]`（真的滚到可视区了 —— scrollY 没变
-     * 就说明滚动还没生效，继续等）。
+     * 这里的判据：`y >= 0`（渲染器在布局缓存里找到了这颗音的坐标；不代表对应
+     * SVG 组一定已挂载）且 `y ∈ [scrollY, scrollY+innerHeight]`（坐标已经进入
+     * 可视区 —— scrollY 没变就说明滚动还没生效，继续等）。
      */
     public void queryMeasureReady(int measure, int voice, int offset,
                                   java.util.function.Consumer<Boolean> cb) {
@@ -991,21 +1131,54 @@ public class SheetView extends WebView {
                 if (d instanceof JSONObject) {
                     JSONObject o = (JSONObject) d;
                     int y = o.optInt("y", -1), sy = o.optInt("sy", 0), h = o.optInt("h", 0);
-                    // y 是未缩放坐标：乘 zoom 才是 CSS 像素（实测 T618：y=1820、zoom=0.64
-                    // → 1164，视口 [1147,1736]，与截图一致）
+                    // y 是未缩放坐标：乘 zoom 才是 CSS 像素。
                     double yCss = y * zoom;
                     ready = y >= 0 && yCss >= sy && yCss <= sy + h;
-                    // 恢复卡在"一直没上屏"时只能靠这行定位：y<0 = 那行还没画出来；
+                    // 跳转卡在"一直没上屏"时只能靠这行定位：y<0 = 渲染器还定位不到这颗音；
                     // yCss 远比 sy+h 大 = zoom 与实际不符（判定永远为 false）。
                     Log.d(TAG, "ready? m=" + measure + " y=" + y + " sy=" + sy + " h=" + h
                             + " zoom=" + String.format("%.3f", zoom)
                             + " yCss=" + Math.round(yCss) + " -> " + ready);
                 }
-                boolean f = ready;
+                final boolean f = ready;
                 if (cb != null) mUi.post(() -> cb.accept(f));
             });
         } catch (Exception e) {
             Log.e(TAG, "queryMeasureReady 失败", e);
+            if (cb != null) mUi.post(() -> cb.accept(false));
+        }
+    }
+
+    /**
+     * 强制滚到目标后再判可见：`wbMeasureVisible` 可能只返回目标行的行内 y
+     * （`y*zoom` 明显小于 `scrollY`），此时把 y 加上 scrollY 才是屏幕坐标；
+     * 若 y 本身已经是绝对坐标则保持原值。返回 false 时调用方还会用光标落位兜底。
+     * 仅恢复流程在强制滚动后使用。
+     */
+    public void queryMeasureReadyAfterScroll(int measure, int voice, int offset,
+                                             java.util.function.Consumer<Boolean> cb) {
+        try {
+            final double zoom = mSheetZoom > 0.05d ? mSheetZoom : mExpectedZoom;
+            send("wbMeasureVisible", pos(measure, voice, offset), (ok, d) -> {
+                boolean ready = false;
+                if (d instanceof JSONObject) {
+                    JSONObject o = (JSONObject) d;
+                    int y = o.optInt("y", -1), sy = o.optInt("sy", 0), h = o.optInt("h", 0);
+                    double yCss = y * zoom;
+                    boolean rowLocal = y >= 0 && sy > 0 && yCss < sy;
+                    double absY = rowLocal ? yCss + sy : yCss;
+                    ready = y >= 0 && absY >= sy && absY <= sy + h;
+                    Log.d(TAG, "ready? m=" + measure + " y=" + y + " sy=" + sy + " h=" + h
+                            + " zoom=" + String.format("%.3f", zoom)
+                            + " yCss=" + Math.round(yCss)
+                            + " local=" + rowLocal + " abs=" + Math.round(absY)
+                            + " -> " + ready);
+                }
+                final boolean f = ready;
+                if (cb != null) mUi.post(() -> cb.accept(f));
+            });
+        } catch (Exception e) {
+            Log.e(TAG, "queryMeasureReadyAfterScroll 失败", e);
             if (cb != null) mUi.post(() -> cb.accept(false));
         }
     }
@@ -1279,7 +1452,7 @@ public class SheetView extends WebView {
                 } catch (Exception ignored) {
                 }
                 send("scrollTo", sc, (ok2, d2) ->
-                        Log.i(TAG, "重绘后回滚到第 " + mLastMeasure + " 小节 -> " + ok2));
+                        Log.i(TAG, "重绘后滚回到第 " + mLastMeasure + " 小节 -> " + ok2));
             }
         });
     }
@@ -1464,8 +1637,9 @@ public class SheetView extends WebView {
                     + "characterData:true});}catch(e){}"
                     + "function tick(){"
                     + "if(!window.__wbSettling){try{mo.disconnect();}catch(e){}return;}"
-                    // 封顶 20s：这是"整页真的画完"的最后兜底，恢复锁也等它。
-                    // ⚠ 别为了"快点放开按钮"把它压到 10s：低性能设备上谱面还没画稳
+                    // 封顶 20s：这是"整页真的画完"的最后兜底；恢复锁另有目标坐标/
+                    // 光标判据，不靠它解锁。
+                    // ⚠ 别为了快点判稳把它压到 10s：低性能设备上谱面还没画稳
                     // 就放开交互，用户的定位会被后续重绘覆盖。
                     + "if(Date.now()-last>=600||Date.now()-t0>20000){"
                     + "window.__wbSettling=false;"
@@ -1801,9 +1975,8 @@ public class SheetView extends WebView {
             case "onSheetOverallLoaded":
                 Log.i(TAG, "谱面渲染完成");
                 reply(action, id, true, "");
-                // 渲染完成后再补一次光标样式：drawSheet 的重绘会重置光标元素，
-                // 这次回调是"整页真的画完了"的时机，比 drawSheet 的 response 更晚、
-                // 更稳（要等全部谱表都画出来，光标才定位得准）
+                // 渲染回执到了先补一次光标样式：drawSheet 的重绘会重置光标元素。
+                // 这个回执不代表 DOM 已稳定；真正判稳仍走 onSheetSettled。
                 applyCursorStyle();
                 if (mListener != null) mListener.onSheetRendered();
                 break;
