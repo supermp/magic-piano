@@ -670,9 +670,15 @@ public class PlayerActivity extends Activity {
             }
 
             @Override
-            public void onSectionKeys(JSONArray keys) {
+            public void onSectionKeys(JSONArray keys, JSONObject start, JSONObject end) {
                 // 渲染器按真实时长算出的"段内音符集合"。存成 Set，点击/停止判断都查它。
+                // 同一段可能因中间行晚布局而分多次上报：端点身份一致时合并，
+                // 首报的空/残缺集合不能把后续补全的段内音符挡在段外。
+                if (!mSecOn && !mSecPicking) return;
+                boolean hasIdentity = start != null && end != null;
+                if (hasIdentity && !sameSectionIdentity(start, end)) return;
                 java.util.HashSet<String> set = new java.util.HashSet<>();
+                if (hasIdentity && mSecKeys != null) set.addAll(mSecKeys);
                 if (keys != null) {
                     for (int i = 0; i < keys.length(); i++) {
                         String k = keys.optString(i, null);
@@ -681,6 +687,15 @@ public class PlayerActivity extends Activity {
                 }
                 mSecKeys = set;
                 Log.i(TAG, "段内音符集合： " + set.size() + " 个");
+            }
+
+            private boolean sameSectionIdentity(JSONObject start, JSONObject end) {
+                return start.optInt("measure", -1) == mSecStartM
+                        && start.optInt("offset", -1) == mSecStartO
+                        && start.optInt("voice", -1) == mSecStartV
+                        && end.optInt("measure", -1) == mSecEndM
+                        && end.optInt("offset", -1) == mSecEndO
+                        && end.optInt("voice", -1) == mSecEndV;
             }
 
             public void onSheetRendered() {
@@ -1538,13 +1553,14 @@ public class PlayerActivity extends Activity {
             toast("再选一个音符作为终点");
             return;
         }
-        // 「更早」= 小节更小；同小节内**按拍位 offset 比**，offset 相同再比声部。
-        // 比较顺序必须小节 → offset → voice：先比 voice 会把右手第 3 拍的起点、
-        // 左手第 1 拍的终点判成"更晚"，实际终点在小节开头。
-        // offset 才是时间轴（拍内第几个音），voice 只决定同一拍内上下的先后。
-        boolean before = m < mSecStartM
-                || (m == mSecStartM && (o < mSecStartO
-                        || (o == mSecStartO && v < mSecStartV)));
+        // 同一小节、同一拍位是同一颗音（换声部也只是同一音团），不能当终点。
+        if (m == mSecStartM && o == mSecStartO) {
+            toast("终点需要选在起点之后的音符");
+            return;
+        }
+        // 「更早」= 小节更小；同小节内按拍位 offset 比。offset 才是时间轴，
+        // voice 只决定同一拍内上下的先后，不参与终点是否更晚的判断。
+        boolean before = m < mSecStartM || (m == mSecStartM && o < mSecStartO);
         if (before) {
             mSecStartM = m; mSecStartO = o; mSecStartV = v;
             mSheet.sectionBegin(m, v, o);
@@ -1554,7 +1570,7 @@ public class PlayerActivity extends Activity {
         mSecEndM = m; mSecEndO = o; mSecEndV = v;
         mSecOn = true;
         mSecPicking = false;
-        // 段内音符集合由渲染器在 confirmSelection 里算好后回调（onSectionKeys）。
+        // 段内音符集合由渲染器的 wbSectionEnd 在 setCustomSection 完成后回算并回调。
         // 先清空，免得沿用上一段选段的旧集合。
         mSecKeys = null;
         // 第二个点：补上右括号（左括号上一步已经画好了）
@@ -1585,7 +1601,7 @@ public class PlayerActivity extends Activity {
         mSecStartM = -1;
         mSecEndM = -1;
         syncPlaySection();   // 清除 native 区间，恢复整曲
-        // 取消：只把括号藏起来（不重绘 —— 重绘会让谱面重排、视口跳回曲首）
+        // 取消：清除选段并重画括号层（不整页重排，否则谱面会重排、视口跳回曲首）
         mSheet.sectionClear();
         mSectionBtn.setState("ic_sheet_section.png", "选段");
         setSectionPickingUi(false);
@@ -3263,7 +3279,7 @@ public class PlayerActivity extends Activity {
     }
 
     /**
-     * 恢复上次的选段：重画左右括号；段内音符集合先由渲染器 confirmSelection 上报，
+     * 恢复上次的选段：重画左右括号；段内音符集合先由 wbSectionEnd 回算上报，
      * 端点行晚布局时再由 sectionRefresh 补算；并把光标/播放头放回上次的位置。
      *
      * 定位优先用上次的光标记（{@code cursor}），只有它不在段内（或无记录）时才回段首 ——
@@ -3277,9 +3293,9 @@ public class PlayerActivity extends Activity {
     private boolean restoreSection(int[] s, int[] cursor) {
         int total = AlgoEngine.get().getMeasureCount();
         int sm = s[0], so = s[1], sv = s[2], em = s[3], eo = s[4], ev = s[5];
-        // 终点必须严格在起点之后：只比小节不够，同一小节里 ev/eo 更小同样是反的
-        // （与 handleSectionTap 的比较口径保持一致：offset 是时间轴，voice 管同一拍上下）。
-        boolean reversed = em == sm && (eo < so || (eo == so && ev < sv));
+        // 终点必须严格晚于起点：同小节内 offset 必须更大；同一 offset 只是同一拍，
+        // 换声部也不算更晚（渲染器按音符 x 坐标校验，同拍会被判 invalid_range）。
+        boolean reversed = em == sm && eo <= so;
         if (sm < 0 || em < sm || reversed || (total > 0 && em >= total)) {
             Log.w(TAG, "旧选段越界/反序，忽略 " + sm + "/" + sv + "/" + so
                     + " -> " + em + "/" + ev + "/" + eo + "（共 " + total + " 小节）");

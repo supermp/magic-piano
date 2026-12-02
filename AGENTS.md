@@ -92,10 +92,10 @@ python tools/deploy.py --apk-only --serial <serial>
 
 - `build.sh` 结尾自动把产物复制成 `dist/magicpiano-<versionName>.apk`（如 `magicpiano-20261123.apk`），并删除 `dist/magicpiano-*.apk` 里的其它文件 —— **交付目录始终只有一个 APK**，不会拿旧包冒充。曲库包（`magicpiano-library-*.zip`）和资产包不受影响。
 - 文件名用 versionName，同一天多次构建会重名覆盖；先后只能看 versionCode（见「版本号」）。
-- 开发资产包 `dist/magicpiano-runtime-assets.zip`（文件名固定）解压到仓库根目录，再生成图片、构建。
+- 开发资产包 `dist/magicpiano-runtime-assets.zip`（文件名固定）解压到仓库根目录，再生成图片、构建。换渲染器、`algo_assets`、`app/lib` 之后必须重跑 `python tools/make_runtime_assets.py`；它是新机器恢复开发环境的唯一来源，漏打会把旧资产带上线，而 APK 的资产校验只查文件存在、查不出内容过期。
 - 交付物统一放 `dist/`；`deploy.py` / `sync_devices.py` 默认取最新的 `magicpiano-*.apk`（可用 `--apk` 指定）。
-- `build.sh` 开头先跑 `tools/check_sheet_patches.py`（渲染器 JS 语法 + 补丁锚点）；
-  `pack.py` 打包前校验 `app/assets` 关键资产存在且非空（algo_assets / fonts / sheetShow / ui），缺任一项直接中止。
+- `build.sh` 开头先跑 `tools/check_sheet_patches.py`（渲染器 JS 语法 + 补丁锚点）；`pack.py` 打包前校验 `app/assets` 关键资产存在且非空（algo_assets / fonts / sheetShow / ui），缺任一项直接中止。
+- 多设备调试时，`install` 报 Success 不代表装到了目标设备；装完必须用 `dumpsys package com.magicpig.piano` 核对实际 `versionCode`，避免旧包配新资产导致 `ufpCreateMP 返回 5`。
 - 改 Java 后必须全量重编。`build.sh` 会清理旧 class，避免隐式编译留下失效类。
 - 改 `app/assets/algo_assets/**` 后同时递增 `AppAssets.VERSION`，否则设备仍使用已解压的旧副本。
 - `app/version-code.txt` 由版本脚本维护，不入库。
@@ -175,21 +175,29 @@ python tools/deploy.py --apk-only --serial <serial>
 
 `SheetView.buildHtml()` 内联 `sheet_show.html`、`jsbridge.js`、`sheet_show.js` 和补丁。这里改坏会导致整页空白。
 
-- 改渲染器 JS（`sheet_show.js` / `jsbridge.js`）或 `sheet_show.html` 后跑 `python tools/check_sheet_patches.py`：
-  内含 `node --check` 语法校验（没装 node 会跳过并提示）与补丁锚点校验；`build.sh` 每次构建也会先跑，
-  任一失败即中止。`buildHtml` 运行期未命中同样直接抛错（不是只打日志）。
-- 改 `buildHtml` 里的补丁匹配串时同步更新 `tools/check_sheet_patches.py` 的 `PATCHES` 清单，否则构建期校验查的仍是旧锚点、照样通过，直到启动时才以空白页暴露。
+渲染器与 `libsfeALG-lib-jni.so`、`algo_kit` 模型均取自参照 App 2.7.0；该版 JNI 是纯增量，新增 `clearTfModelsChecked` / `getModelLifecycleVersion`，旧符号全保留。它删掉了 `wbSectionBegin/End/Clear`、`wbMeasureVisible`（选段改由 `MagicCustomSectionController` 内部驱动），`buildHtml` 里有一段兼容层按旧语义把它们注册回来，并在选段完成后用 `listAllChordContainer` 重算段内音符集合、回调 `onSectionKeys`（2.7.0 删掉了 `collectSectionKeys`，不补的话「段外定位拦截」会永远放行）。同一段可能因中间行晚布局而分多次回调，按 `start/end` 端点身份合并；首次的空/残缺集合不能把后续补全的段内音符挡在段外。
+
+`wbSectionEnd` 必须**先把终点写进 `_endNotePosition`、再调 `setCustomSection`**：后者内部先 `waitForMeasure(终点小节)`，远距离恢复时那一行还没布局，等待会一直挂着（无超时）或整页重建时被 reject，两条路径都不会写 `_endNotePosition`，结果只剩左括号、`sectionRefresh` 永远返回 `deferred(begin=ready,end=none)`。等待期间用户若取消选段、重选起点或终点，旧 Promise 回写时按当前 `__wbSecBegin` / `__wbSecEnd` 身份处理：控制器仍停在旧段时擦掉，已有新起点/新终点则恢复当前端点，避免括号在清除后复活或覆盖新端点。`setCustomSection` 返回失败或 reject 时，预写的终点要回滚掉；若同一段已有新终点则保留新终点，不能把非法终点画成右括号，也不能把后来的合法终点擦掉。
+
+2.7.0 把点击回调的入口条件收紧成 `"none"===gState.sectionMode`；只有 `adjustSheetSections` 会写 `gState.sectionMode`，本页不调用它，`sectionMode` 恒为默认 `"none"`（`sendInitPage` 传的 `mode:"preview"` 只影响 UI，不写这个字段），点击走的是多休止符/普通音符的分支，直接回调 `onNoteClick2`，不要另加 `preview` 放行补丁。`isPositionInSelectedSection` 只出现在 `show` 模式的 `clickPlay` 分支，本页不会走到。
+
+**换引擎必须同步资产版本目录**：`libsfeALG` 里内置了每类资产的清单，形如 `{"…tflite":字节数…,"ver":"2.5.1","type":{"major":"computation","sub":"transcription_piano"}}`，引擎按清单里的 `ver` 找 `algo_assets/<major>/<sub>/<ver>/`。2.7.0 要 `transcription_piano` **2.5.1**；只换 so 不改目录名会让转谱模型在跟弹时加载不到。目录改名后必须 +1 `AppAssets.VERSION`。漏这一步的症状：点「演奏」弹「这首曲子暂时开不了演奏」，logcat 里是 `演奏出错：ufpCreateMP 返回 5`；试听不受影响（只走音源），所以只测试听发现不了。对照办法：`strings`/字节搜 `.so` 里的 `"ver":"` 清单，与 `app/assets/algo_assets` 的目录名逐个核对。
+
+- 改渲染器 JS（`sheet_show.js` / `jsbridge.js`）或 `sheet_show.html` 后跑 `python tools/check_sheet_patches.py`：内含 `node --check` 语法校验（没装 node 会跳过并提示）与补丁锚点校验；`build.sh` 每次构建也会先跑，任一失败即中止。`buildHtml` 运行期未命中同样直接抛错（不是只打日志）。
+- 改 `buildHtml` 里的补丁匹配串时同步更新 `tools/check_sheet_patches.py` 的 `PATCHES` 清单，否则构建期校验查的仍是旧锚点、照样通过，直到启动时才以空白页暴露。当前共 24 个锚点。
+- 换渲染器前先确认 `wb*` 兼容层仍打得进去；2.7.0 之后若再升级，兼容层实际依赖 `MagicCustomSectionController` 的 `_beginNotePosition` / `_endNotePosition` 字段、`setCustomSection` / `drawV2` / `setShow` / `exitMode`，以及 `VexFlowCache` 的 `getChordContainerContextByNotePosition` / `listAllChordContainer` / `getNotePositionFromChordContainer`。
+- `callHandler` 对书签/评论/录音/练习分级/VIP 引导等通知类回调直接回成功（拒绝会变成 promise rejection 噪音）；选段相关的 6 个只打日志。真正的未知 action 仍走 default 拒绝，便于发现新接口。
 - Java→JS 明文 JSON 在桥接前保护 `%`，避免原桥 `decodeURIComponent` 抛 `URIError`；UTF-8 使用 `TextDecoder`。
 - 光标统一使用 `#sheet-cursor-preview` 金色胶囊；只有一套位置状态和一条阅读存档。
 - 渲染器恒为 preview 模式；演奏态由 Java `mPerformMode` 控制整小节高亮（命中标记另走结果接口），不切 magic、不重绘。
 - 点谱面定位不主动滚屏；进度条、恢复和回起点允许滚动。重画光标不得无条件抢回视口。
 - 长谱逐行绘制只挂载视口附近行；SVG 高度按 1024 单位批量 resize，末行强制精确尺寸。谱面顶部缓存只在 header 高度不变的页面有效。
 - deep traversal 常规每轮跑满 8ms 让出，跳转等待放宽到 128ms；渲染调度必须使用 setTimeout，不恢复 MessageChannel。
-- 常规渲染日志默认静默，错误（error/failed/failure/exception/fatal/crash）仍走 `console.error`；
-  完整日志由调试会话打开（`SheetView.setRenderDebug` 注入 `window.__wbRenderDebug`），不要把逐行日志接回 Binder/UI 线程。
+- 注入的 `#viewer path,#viewer line{stroke-width:1}` 会盖掉所有 path/line 的 `stroke-width` **属性**（CSS 优先级高于 presentation attribute）。要给某个 path 自定义描边，必须同时写 inline style（`el.style.strokeWidth`），只设 `setAttribute("stroke-width", …)` 不生效 —— 选段端点就是靠补回 inline style 才恢复到旧版粗细的。
+- 常规渲染日志默认静默，错误（error/failed/failure/exception/fatal/crash）仍走 `console.error`；完整日志由调试会话打开（`SheetView.setRenderDebug` 注入 `window.__wbRenderDebug`），不要把逐行日志接回 Binder/UI 线程。
 - 恢复/跳转到未渲染位置时显示载入卡；跳转以目标小节的布局坐标进入视口为完成判据，恢复以目标行画出、强制滚动后的 `queryMeasureReadyAfterScroll` 结果或光标落位为判据，并提供取消与完整状态回滚。
 - 恢复远跳时，目标行未布局前不要滚动、不要采信 `wbMeasureVisible` 的 y（可能返回曲首附近的临时坐标）；目标行画出后先发起一次目标滚动。`wbMeasureVisible` 可能只回行内 y（`y*zoom` 明显小于 `scrollY`），恢复强制滚动后用 `y*zoom + scrollY` 还原；光标已落到目标但坐标仍判 false 时按落位解锁。
-- 恢复或远跳转后选段端点行可能晚布局：`sectionRefresh` 只重画现有括号，端点就绪时补算 `collectSectionKeys`；空集/未到时不判段外，起终点始终放行。
+- 恢复或远跳转后选段端点行可能晚布局：`sectionRefresh` 只重画现有括号，端点就绪时用 `listAllChordContainer` 补算段内音符集合（2.7.0 已删掉 `collectSectionKeys`）；空集/未到时不判段外，起终点始终放行。
 - 选段补画 dirty 只在 `beginJumpWait` / `restoreSection` 标记；新增整页重建入口必须在那里补标记。deferred 重试上限 5 次（每 800ms 一次），超了保留 dirty、只等渲染事件。
 - 迟到 JS 回调必须校验当前目标身份；Activity 销毁后不得继续触达 listener。
 

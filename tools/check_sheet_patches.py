@@ -55,6 +55,15 @@ PATCHES = [
      'o.prototype.measuresRowInViewPort=function(e){var t,'
      'n=document.body.getBoundingClientRect().top,n=l.MusicScoreController.shareInstance.'
      'musicSheetView.element.getBoundingClientRect().top-n,r=window.scrollY', 1),
+    ('选段端点垫底色',
+     'js',
+     'r.setAttribute("stroke","#F9D5D8"),r.setAttribute("stroke-width",String(8))', 1),
+    ('选段端点主描边',
+     'js',
+     'o.setAttribute("stroke-width",String(6)),o.setAttribute("stroke-linecap","round")', 1),
+    ('选段兼容层注册点',
+     'js',
+     'P.registerHandler("confirmCustomSection",function(){', 1),
     ('渲染调度 setTimeout',
      'js',
      'O="undefined"!=typeof MessageChannel?new MessageChannel:null,I=[]', 1),

@@ -32,7 +32,7 @@ public final class AppAssets {
      * （判定参数）、模型或音源，都必须 +1，否则设备上永远是旧副本，
      * `eva.json` 里的 `params` 不会跟着更新。
      */
-    private static final int VERSION = 7;
+    private static final int VERSION = 9;
 
     private AppAssets() {
     }

@@ -134,7 +134,15 @@ public class SheetView extends WebView {
          * 选段确认后，渲染器用**真实时长**算出的"段内包含哪些音"。
          * 每项是 "measure|offset|voice"。这是唯一跨声部也正确的依据 ——
          * offset 只是"声部内序号"，左右手各自编号，单独拿来比必然出错。
+         *
+         * start/end 是本次上报对应的选段端点；同一段可能因中间行晚布局而分多次上报，
+         * 上层据此只合并同一段的结果，避免旧段的迟到集合污染新选段。
          */
+        default void onSectionKeys(JSONArray keys, JSONObject start, JSONObject end) {
+            onSectionKeys(keys);
+        }
+
+        /** 兼容旧调用方；不支持端点身份时按整段替换处理。 */
         default void onSectionKeys(JSONArray keys) {
         }
 
@@ -216,7 +224,7 @@ public class SheetView extends WebView {
      * 偏移和双谱表光标的 y 公式。
      *
      * 原版 magic 的其它效果我们本来就没在用：呼吸光柱（光标已统一金胶囊）、
-     * 弹对染色（当前全黑 + 红叉）、命中星光（未接）、onPageClick（没注册）、
+     * 弹对染色（当前全黑 + 红叉）、命中星光（未接）、onPageClick（仅回成功）、
      * levelRange 关卡裁剪（不传）。
      *
      * 这个布尔只影响演奏态：moveCursor2 的 need_highlight_measure，以及阻止 reissueCursor
@@ -576,8 +584,12 @@ public class SheetView extends WebView {
                     // 回调静默丢掉。顺手暴露选段重绘：恢复存档时目标行还没布局，
                     // drawV2 会隐藏括号，布局完成后只重画、不重设区间，并补算段内音符集合。
                     "window.__wbCallHandler=function(a,d){try{P.callHandler(a,d);}catch(x){}},"
+                            + "window.__wbSamePos=function(a,b){try{return !!a&&!!b&&"
+                            + "a.measure===b.measure&&a.voice===b.voice&&a.offset===b.offset}"
+                            + "catch(x){return !1}},"
                             + "window.__wbSectionRedraw=function(){try{var c=Z.MagicCustomSectionController."
-                            + "shareInstance,b=c.beginNotePosition,e=c.endNotePosition,"
+                            + "shareInstance,b=c._beginNotePosition||c.beginNotePosition,"
+                            + "e=c._endNotePosition||c.endNotePosition,"
                             + "p=D.VexFlowCache.getPart(\"P1\"),q=function(x){if(!x)return 'none';try{"
                             + "var n=p.getChordContainerContextByNotePosition(x);"
                             + "if(!n||!n.measureCell)return 'missing';"
@@ -586,10 +598,15 @@ public class SheetView extends WebView {
                             + "if(!b&&!e)return 'empty(begin=none,end=none)';"
                             + "if('missing'===bs||'missing'===es)"
                             + "return 'deferred(begin='+bs+',end='+es+')';"
-                            + "c.setShow(!0),c.drawV2();"
-                            // 端点行刚布局完时补算一次段内音符集合：恢复存档时
-                            // sectionEnd 可能早于布局，首次 collectSectionKeys 只拿到空集。
-                            + "try{if('ready'===bs&&'ready'===es)N.collectSectionKeys(b,e);}catch(z){}"
+                            + "c.drawV2();"
+                            // 端点行刚布局完时补算一次段内音符集合：恢复存档时 sectionEnd 可能早于布局，
+                            // 首次收集可能为空。2.7.0 已删掉 N.collectSectionKeys，这里按旧口径自己算并回调，
+                            // 否则「段外定位拦截」要等用户重新点一次选段才生效。
+                            + "try{if('ready'===bs&&'ready'===es){var o=[],"
+                            + "L=p.listAllChordContainer(b,e);"
+                            + "for(var i=0;i<L.length;i++){var q2=p.getNotePositionFromChordContainer(L[i]);"
+                            + "q2&&o.push(q2.measure+\"|\"+q2.offset+\"|\"+q2.voice)}"
+                            + "P.callHandler(\"onSectionKeys\",{keys:o,start:b,end:e})}}catch(z){}"
                             + "return 'drawn(begin='+bs+',end='+es+')'}"
                             + "catch(x){return 'error:'+String(x)}},"
                             + "F.MusicScoreController.shareInstance.addOnDrawMeasuresRowListener("
@@ -617,6 +634,115 @@ public class SheetView extends WebView {
         } else {
             Log.w(TAG, "速度记号上移补丁未命中（JS 结构变了？）");
             missed.add("速度记号上移");
+        }
+
+        // ---- 补丁：选段端点加粗 ----
+        // 端点走的是 MagicSectionEndPoint 的 path 绘制（"border-line" 垫底 + "main-line" 渐变覆盖）。
+        // 变细的根因不在数值：我们注入的样式里有 `#viewer path{stroke-width:1}`，
+        // 而 CSS 的优先级高于 presentation attribute，于是 path 上的 stroke-width 全被压成 1。
+        // 旧版在设属性的同时还写了 `style.strokeWidth`（inline style 压得住 CSS），新版只留了属性。
+        // 这里把 inline style 补回去，数值沿用旧版的 6 / 5。
+        String secBorderKey = "r.setAttribute(\"stroke\",\"#F9D5D8\"),"
+                + "r.setAttribute(\"stroke-width\",String(8))";
+        String secMainKey = "o.setAttribute(\"stroke-width\",String(6)),"
+                + "o.setAttribute(\"stroke-linecap\",\"round\")";
+        if (app.contains(secBorderKey) && app.contains(secMainKey)) {
+            app = app.replace(secBorderKey, "r.setAttribute(\"stroke\",\"#F9D5D8\"),"
+                    + "r.setAttribute(\"stroke-width\",String(6)),r.style.strokeWidth=\"6\"");
+            app = app.replace(secMainKey, "o.setAttribute(\"stroke-width\",String(5)),"
+                    + "o.style.strokeWidth=\"5\",o.setAttribute(\"stroke-linecap\",\"round\")");
+            Log.i(TAG, "选段端点加粗补丁已应用（inline strokeWidth 6/5，压过 CSS）");
+        } else {
+            Log.w(TAG, "选段端点加粗补丁未命中（JS 结构变了？）");
+            if (!app.contains(secBorderKey)) missed.add("端点垫底色");
+            if (!app.contains(secMainKey)) missed.add("端点主描边");
+        }
+
+        // ---- 兼容层：渲染器把 wb* 桥移除后按旧语义重新注册 ----
+        // 新版（2.7.0）的选段改由 customSectionController / MagicCustomSectionController 内部驱动，
+        // 不再暴露 wbSectionBegin/End/Clear 与 wbMeasureVisible；但 SheetView 的选段、恢复判据
+        // 全依赖这四个，这里在原位置按旧语义补回来：起点设进控制器并重画（优先用 setBeginPoint，
+        // 控制器没有 setter 时直接写字段），终点调用 setCustomSection 画完整括号，清除走 exitMode。
+        String secAnchor = "P.registerHandler(\"confirmCustomSection\",function(){";
+        if (app.contains(secAnchor)) {
+            String wbCompat =
+                    // setCustomSection 失败（invalid_range）或 await 被 reject 时，不能让
+                    // 预写的 _endNotePosition 继续画出右括号。若等待期间已经有新终点，
+                    // 恢复新终点；否则回滚到左括号，或清空控制器。
+                    "window.__wbSectionRestore=function(b,e){try{var c=Z.MagicCustomSectionController."
+                    + "shareInstance,nb=window.__wbSecBegin,ne=window.__wbSecEnd;"
+                    + "if(!nb){c.exitMode();return}"
+                    + "if(window.__wbSamePos(c._beginNotePosition,b)"
+                    + "&&window.__wbSamePos(c._endNotePosition,e)){"
+                    + "c._beginNotePosition=nb;c._endNotePosition=ne||null;c.setShow(!0);c.drawV2()}}catch(x){}},"
+                    + "window.__wbSectionRollback=function(b,e){try{var c=Z.MagicCustomSectionController."
+                    + "shareInstance;if(window.__wbSecBegin!==b)return;var ne=window.__wbSecEnd;"
+                    + "if(ne&&ne!==e){if(window.__wbSamePos(c._beginNotePosition,b)){"
+                    + "c._endNotePosition=ne;c.setShow(!0);c.drawV2()}return}"
+                    + "if(c._beginNotePosition&&window.__wbSamePos(c._beginNotePosition,b)){"
+                    + "c._endNotePosition=null;c.setShow(!0);c.drawV2()}"
+                    + "else if(!c._beginNotePosition){c.exitMode()}}catch(x){}},"
+                    + "P.registerHandler(\"wbMeasureVisible\",function(e,t){var sy=window.scrollY||0,"
+                    + "h=window.innerHeight||0;try{var part=D.VexFlowCache.getPart(\"P1\");var pos=null;"
+                    + "try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:e.voice||0,"
+                    + "offset:e.offset||0},0)}catch(x){}"
+                    + "if(!pos){try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:e.voice||0,"
+                    + "offset:0},0)}catch(x){}"
+                    + "if(!pos){try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:0,"
+                    + "offset:0},0)}catch(x){}}}var y=pos&&pos.y!=null?pos.y:-1;"
+                    + "t({ok:!0,y:Math.round(y),sy:Math.round(sy),h:Math.round(h),"
+                    + "vis:!!(!pos||(y>=sy&&y<=sy+h))})}catch(err){t({ok:!0,vis:!0,"
+                    + "err:String(err)})}}),"
+                    + "P.registerHandler(\"wbSectionBegin\",function(e,t){window.__wbSecBegin=e;"
+                    + "window.__wbSecEnd=null;"
+                    // drawV2 只要 _beginNotePosition 非空就画起点端点（内部 l 用 begin 算、
+                    // 中间区域要 begin+end 都有才算），所以只设起点也能给用户即时反馈。
+                    + "try{var c=Z.MagicCustomSectionController.shareInstance;"
+                    + "if(c.setBeginPoint)c.setBeginPoint(e);else c._beginNotePosition=e;"
+                    + "if(c.setEndPoint)c.setEndPoint(null);else c._endNotePosition=null;"
+                    + "c.setShow(!0);c.drawV2()}catch(x){}"
+                    + "t&&t({ok:!0})}),"
+                    + "P.registerHandler(\"wbSectionEnd\",function(e,t){var b=window.__wbSecBegin;"
+                    + "if(!b){t&&t({ok:false,error:'no_begin'});return}"
+                    + "window.__wbSecEnd=e;"
+                    // setCustomSection 内部先 waitForMeasure(终点小节)：远距离恢复时终点行还没布局，
+                    // 它会一直挂着（无超时），整页重建时又可能被 clearAllListeners reject；
+                    // 这两种失败路径下 setCustomSection 都不会写 _endNotePosition，于是只剩左括号。
+                    // 先把终点落到控制器上，drawV2 只画已布局的端点，剩下的交给 sectionRefresh 在行画出后补。
+                    + "var c;try{c=Z.MagicCustomSectionController.shareInstance}catch(x){"
+                    + "t&&t({ok:false,error:String(x)});return}"
+                    + "try{c._endNotePosition=e}catch(x){}"
+                    + "var p;try{p=c.setCustomSection(b,e)}catch(x){window.__wbSectionRollback(b,e);"
+                    + "t&&t({ok:false,error:String(x)});return}"
+                    + "Promise.resolve(p)"
+                    + ".then(function(r){"
+                    // waitForMeasure 期间用户可能已经取消选段（__wbSecBegin 被清）、重选起点或终点；
+                    // 旧结果回来时 setCustomSection 已经写过起终点，不能只丢弃回调。起终点任一身份
+                    // 已变都按当前状态恢复，避免旧段复活或覆盖新终点。
+                    + "if(window.__wbSecBegin!==b||window.__wbSecEnd!==e){"
+                    + "window.__wbSectionRestore(b,e);"
+                    + "t&&t({ok:false,error:'superseded'});return}"
+                    + "if(!(r&&r.success)){"
+                    + "window.__wbSectionRollback(b,e);"
+                    + "t&&t({ok:false,error:(r&&r.error)||'fail'});return}"
+                    // 新版删掉了 collectSectionKeys：段内音符集合改在这里按旧口径重算，
+                    // 否则 Java 的 mSecKeys 恒为 null，「段外定位」就永远放行。
+                    + "try{var p=D.VexFlowCache.getPart(\"P1\"),o=[];if(p){for(var L=p.listAllChordContainer(b,e),"
+                    + "i=0;i<L.length;i++){var q=p.getNotePositionFromChordContainer(L[i]);"
+                    + "q&&o.push(q.measure+\"|\"+q.offset+\"|\"+q.voice)}}"
+                    + "P.callHandler(\"onSectionKeys\",{keys:o,start:b,end:e})}catch(err){}"
+                    + "t&&t({ok:true})})"
+                    + ".catch(function(x){window.__wbSectionRollback(b,e);"
+                    + "t&&t({ok:false,error:String(x)})})}),"
+                    + "P.registerHandler(\"wbSectionClear\",function(e,t){window.__wbSecBegin=null;"
+                    + "window.__wbSecEnd=null;"
+                    + "try{Z.MagicCustomSectionController.shareInstance.exitMode()}catch(x){}"
+                    + "t&&t({ok:true})}),";
+            app = app.replace(secAnchor, wbCompat + secAnchor);
+            Log.i(TAG, "wb* 兼容层已注入（选段 + 视口查询）");
+        } else {
+            Log.w(TAG, "wb* 兼容层未注入：找不到 confirmCustomSection 注册点");
+            missed.add("wb 兼容层");
         }
 
         // ---- 补丁：结果只画红叉，符头一律黑色 ----
@@ -930,12 +1056,11 @@ public class SheetView extends WebView {
             // 底色统一用预览页的奶油白。原版演奏页是暖羊皮纸，但用户明确
             // 要求"演奏态没必要跟着换，维持试听时的颜色"，所以两种 mode 同色。
             p.put("bg_color", "#FFFCE8");
-            // feature.single_note_play：开光标旁那个单音播放图标。它不只是装饰 ——
-            // 原版 moveMagicCursor 的 animation_type="shake" 抖的就是这个元素。
-            // 我们的命中反馈不靠它（错音画红叉），这里仍按原版开着，
-            // 免得以后想用 shake 时发现图标根本没画出来。
+            // feature.single_note_play：本机没有单音播放实现，不开这个图标。
+            // 原版 moveMagicCursor 的 animation_type="shake" 会用它，但本机命中反馈
+            // 走红叉，不需要；开着只会让用户点图标后静默无声音。
             JSONObject feature = new JSONObject();
-            feature.put("single_note_play", true);
+            feature.put("single_note_play", false);
             p.put("feature", feature);
 
             // ---- 谱面缩放：一屏稳定放下约 3 行 ----
@@ -1026,8 +1151,8 @@ public class SheetView extends WebView {
     /**
      * 选段的**渐进绘制**：点第一下就画出左括号，点第二下再补右括号。
      *
-     * 复用渲染器 MagicCustomSectionController 自己的 setBeginPoint / setEndPoint + drawV2
-     * （drawV2 本来就支持"只有起点"或"只有终点"），所以不用等两个点齐了才画。
+     * wbSectionBegin 兼容层把起点设进控制器并 drawV2；wbSectionEnd 再调用
+     * setCustomSection 画完整括号（drawV2 支持只有起点或只有终点）。
      */
     public void sectionBegin(int measure, int voice, int offset) {
         try {
@@ -1053,7 +1178,7 @@ public class SheetView extends WebView {
      * 端点行还没布局时，drawV2 取不到音符上下文会隐藏括号；
      * 布局完成 / 跳转目标上屏 / 画面判稳后再调一次，把括号补回来。
      * 端点已布局时顺带补算一次段内音符集合：恢复存档时 sectionEnd 可能
-     * 早于布局，首次 collectSectionKeys 只拿到空集。
+     * 早于布局，首次收集可能为空，等这里端点就绪后再补全。
      */
     public void sectionRefresh(java.util.function.Consumer<String> cb) {
         safeEval("(function(){return window.__wbSectionRedraw"
@@ -1065,10 +1190,10 @@ public class SheetView extends WebView {
     }
 
     /**
-     * 取消选段：只把两个括号藏起来 + 清掉内部记录，**不重绘**。
+     * 取消选段：清掉控制器的起终点，只重画选段层，不整页重排。
      *
-     * 整页重绘会重排谱面、滚回曲首；drawV2 只画不擦，控制器本身有
-     * setShow(false)，正好用来"擦"。
+     * 整页重绘会重排谱面、滚回曲首；exitMode 内部的 drawV2 只擦括号和段内高亮，
+     * 不动谱面布局。
      */
     public void sectionClear() {
         try {
@@ -1087,8 +1212,21 @@ public class SheetView extends WebView {
                                     java.util.function.Consumer<Boolean> cb) {
         try {
             send("wbMeasureVisible", pos(measure, voice, offset), (ok, d) -> {
-                boolean vis = (d instanceof JSONObject) && ((JSONObject) d).optBoolean("vis", false);
-                if (cb != null) mUi.post(() -> cb.accept(vis));
+                // wbMeasureVisible 返回未缩放坐标；直接拿 y 和 CSS 的 scrollY 比会受
+                // zoom 影响。定位不到音符时按“可见”兜底，避免播放跟随被误暂停。
+                boolean vis = true;
+                if (d instanceof JSONObject) {
+                    JSONObject o = (JSONObject) d;
+                    int y = o.optInt("y", -1);
+                    if (y >= 0) {
+                        int sy = o.optInt("sy", 0), h = o.optInt("h", 0);
+                        double zoom = mSheetZoom > 0.05d ? mSheetZoom : mExpectedZoom;
+                        double yCss = y * zoom;
+                        vis = yCss >= sy && yCss <= sy + h;
+                    }
+                }
+                final boolean f = vis;
+                if (cb != null) mUi.post(() -> cb.accept(f));
             });
         } catch (Exception e) {
             Log.e(TAG, "queryMeasureVisible 失败", e);
@@ -2051,9 +2189,11 @@ public class SheetView extends WebView {
                 reply(action, id, true, true);
                 JSONObject kb = (data instanceof JSONObject) ? (JSONObject) data : new JSONObject();
                 final JSONArray ka = kb.optJSONArray("keys");
+                final JSONObject st = kb.optJSONObject("start");
+                final JSONObject en = kb.optJSONObject("end");
                 final Listener l2 = mListener;
                 if (l2 != null) {
-                    mUi.post(() -> l2.onSectionKeys(ka));
+                    mUi.post(() -> l2.onSectionKeys(ka, st, en));
                 }
                 break;
             }
@@ -2077,8 +2217,58 @@ public class SheetView extends WebView {
                 reply(action, id, true, 999);
                 break;
 
+            // 通知类回调：本机没有对应功能（书签/评论/录音/练习分级/VIP 引导等），
+            // 回成功即可 —— 拒绝会变成 promise rejection，只是徒增日志噪音。
+            case "didDrawedInitialCursor":
+            case "didDrawedInitialStartPoint":
+            case "onScroll":
+            case "onPageClick":
+            case "navigateToVipPage":
+            case "onChangeBookMark":
+            case "onExitBookMarkMode":
+            case "onBackToBookMarkShowChange":
+            case "onAddSymbol":
+            case "onDeleteSymbol":
+            case "onClearSymbols":
+            case "onStartCommentSymbol":
+            case "onStopCommentSymbol":
+            case "onCancelSendSymbol":
+            case "updateCommentExtrasData":
+            case "onStartRecordVoice":
+            case "onStopRecordVoice":
+            case "onCancelSendVoice":
+            case "onSendRecordVoice":
+            case "onPlayCommentVoice":
+            case "onStopPlayCommentVoice":
+            case "onPlaySublevel":
+            case "onSubLevelRender":
+            case "showPracticeReplayAlert":
+            case "onKnowMultipleTouchuScrollFeature":
+            case "showMagicToastWithType":
+            case "userAction":
+            case "onHelpNotationHidden":
+                reply(action, id, true, true);
+                break;
+
+            case "onPlaySingleNote":
+                // 单音播放没有实现，feature.single_note_play 也已经关掉；
+                // 万一旧回调还进来，明确拒绝，不要回一个"成功但没有声音"。
+                reply(action, id, false, "offline shell: 单音播放未实现");
+                break;
+
+            // 选段相关通知：括号由渲染器自己画，这里只留日志便于排障。
+            case "onCustomSectionModeChange":
+            case "onCustomSectionPositionChange":
+            case "onExitCustomSectionMode":
+            case "onChangeCustomSection":
+            case "onSetCustomSectionException":
+            case "sectionCallback":
+                Log.i(TAG, action + " -> " + data);
+                reply(action, id, true, true);
+                break;
+
             default:
-                // 其余都是跟弹评测 / 社区评论 / VIP 引导相关的回调，单机版一律不支持。
+                // 其余是跟弹评测 / 社区互动等本机没有的能力，明确拒绝便于发现新接口。
                 reply(action, id, false, "offline shell: 不支持 " + action);
                 break;
         }
