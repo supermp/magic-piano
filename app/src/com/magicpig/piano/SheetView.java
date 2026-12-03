@@ -121,9 +121,12 @@ public class SheetView extends WebView {
          */
         void onNoteClick(int measure, int offset, int voice);
 
-        /** 渲染器拒绝了选段范围（例如区间里音符太少 / 位置不合法）。 */
         /** 选段：起点已定（渲染器画好左括号了）。 */
         default void onSectionBegin() {
+        }
+
+        /** 完整选段已写入控制器；终点未布局时由监听者触发 sectionRefresh 补画并重算段内集合。 */
+        default void onSectionSet(boolean ok) {
         }
 
         /** 选段：起终点都定了（新选完，或拖动微调完）。start/end 形如 {measure,voice,offset}。 */
@@ -584,12 +587,8 @@ public class SheetView extends WebView {
                     // 回调静默丢掉。顺手暴露选段重绘：恢复存档时目标行还没布局，
                     // drawV2 会隐藏括号，布局完成后只重画、不重设区间，并补算段内音符集合。
                     "window.__wbCallHandler=function(a,d){try{P.callHandler(a,d);}catch(x){}},"
-                            + "window.__wbSamePos=function(a,b){try{return !!a&&!!b&&"
-                            + "a.measure===b.measure&&a.voice===b.voice&&a.offset===b.offset}"
-                            + "catch(x){return !1}},"
                             + "window.__wbSectionRedraw=function(){try{var c=Z.MagicCustomSectionController."
-                            + "shareInstance,b=c._beginNotePosition||c.beginNotePosition,"
-                            + "e=c._endNotePosition||c.endNotePosition,"
+                            + "shareInstance,b=c.beginNotePosition,e=c.endNotePosition,"
                             + "p=D.VexFlowCache.getPart(\"P1\"),q=function(x){if(!x)return 'none';try{"
                             + "var n=p.getChordContainerContextByNotePosition(x);"
                             + "if(!n||!n.measureCell)return 'missing';"
@@ -599,7 +598,7 @@ public class SheetView extends WebView {
                             + "if('missing'===bs||'missing'===es)"
                             + "return 'deferred(begin='+bs+',end='+es+')';"
                             + "c.drawV2();"
-                            // 端点行刚布局完时补算一次段内音符集合：恢复存档时 sectionEnd 可能早于布局，
+                            // 端点行刚布局完时补算一次段内音符集合：恢复存档时 sectionSet 可能早于布局，
                             // 首次收集可能为空。2.7.0 已删掉 N.collectSectionKeys，这里按旧口径自己算并回调，
                             // 否则「段外定位拦截」要等用户重新点一次选段才生效。
                             + "try{if('ready'===bs&&'ready'===es){var o=[],"
@@ -658,31 +657,21 @@ public class SheetView extends WebView {
             if (!app.contains(secMainKey)) missed.add("端点主描边");
         }
 
-        // ---- 兼容层：渲染器把 wb* 桥移除后按旧语义重新注册 ----
-        // 新版（2.7.0）的选段改由 customSectionController / MagicCustomSectionController 内部驱动，
-        // 不再暴露 wbSectionBegin/End/Clear 与 wbMeasureVisible；但 SheetView 的选段、恢复判据
-        // 全依赖这四个，这里在原位置按旧语义补回来：起点设进控制器并重画（优先用 setBeginPoint，
-        // 控制器没有 setter 时直接写字段），终点调用 setCustomSection 画完整括号，清除走 exitMode。
+        // ---- 兼容层：补 2.7.0 移除的 wb* 入口 ----
+        // 2.7.0 删掉了 wbSectionBegin/End/Clear 与 wbMeasureVisible，选段绘制改由
+        // MagicCustomSectionController 负责。这里只补必要能力：
+        //   - wbSectionBegin：画起点预览；
+        //   - wbSectionSet：起终点一次性写入控制器（不维护第二套端点状态）；
+        //   - wbMeasureVisible：给试听跟随判断视口；
+        //   - __wbSectionRedraw：端点行晚布局后补画并补算段内音符集合。
+        // 不调用 setCustomSection handler：它走常规 CustomSectionController，终点未布局时
+        // 整段会先进 customSectionCache，控制器反而没有终点，sectionRefresh 会误判成
+        // “已画完”。这里直接写控制器端点，行未布局时由 __wbSectionRedraw 返回 deferred，
+        // Java 用 sectionRefresh 的既有重试补画。
         String secAnchor = "P.registerHandler(\"confirmCustomSection\",function(){";
         if (app.contains(secAnchor)) {
             String wbCompat =
-                    // setCustomSection 失败（invalid_range）或 await 被 reject 时，不能让
-                    // 预写的 _endNotePosition 继续画出右括号。若等待期间已经有新终点，
-                    // 恢复新终点；否则回滚到左括号，或清空控制器。
-                    "window.__wbSectionRestore=function(b,e){try{var c=Z.MagicCustomSectionController."
-                    + "shareInstance,nb=window.__wbSecBegin,ne=window.__wbSecEnd;"
-                    + "if(!nb){c.exitMode();return}"
-                    + "if(window.__wbSamePos(c._beginNotePosition,b)"
-                    + "&&window.__wbSamePos(c._endNotePosition,e)){"
-                    + "c._beginNotePosition=nb;c._endNotePosition=ne||null;c.setShow(!0);c.drawV2()}}catch(x){}},"
-                    + "window.__wbSectionRollback=function(b,e){try{var c=Z.MagicCustomSectionController."
-                    + "shareInstance;if(window.__wbSecBegin!==b)return;var ne=window.__wbSecEnd;"
-                    + "if(ne&&ne!==e){if(window.__wbSamePos(c._beginNotePosition,b)){"
-                    + "c._endNotePosition=ne;c.setShow(!0);c.drawV2()}return}"
-                    + "if(c._beginNotePosition&&window.__wbSamePos(c._beginNotePosition,b)){"
-                    + "c._endNotePosition=null;c.setShow(!0);c.drawV2()}"
-                    + "else if(!c._beginNotePosition){c.exitMode()}}catch(x){}},"
-                    + "P.registerHandler(\"wbMeasureVisible\",function(e,t){var sy=window.scrollY||0,"
+                    "P.registerHandler(\"wbMeasureVisible\",function(e,t){var sy=window.scrollY||0,"
                     + "h=window.innerHeight||0;try{var part=D.VexFlowCache.getPart(\"P1\");var pos=null;"
                     + "try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:e.voice||0,"
                     + "offset:e.offset||0},0)}catch(x){}"
@@ -693,56 +682,28 @@ public class SheetView extends WebView {
                     + "t({ok:!0,y:Math.round(y),sy:Math.round(sy),h:Math.round(h),"
                     + "vis:!!(!pos||(y>=sy&&y<=sy+h))})}catch(err){t({ok:!0,vis:!0,"
                     + "err:String(err)})}}),"
-                    + "P.registerHandler(\"wbSectionBegin\",function(e,t){window.__wbSecBegin=e;"
-                    + "window.__wbSecEnd=null;"
-                    // drawV2 只要 _beginNotePosition 非空就画起点端点（内部 l 用 begin 算、
-                    // 中间区域要 begin+end 都有才算），所以只设起点也能给用户即时反馈。
+                    + "P.registerHandler(\"wbSectionBegin\",function(e,t){"
+                    // drawV2 只要控制器有起点就画左括号（中间高亮要起终点都有）。
                     + "try{var c=Z.MagicCustomSectionController.shareInstance;"
-                    + "if(c.setBeginPoint)c.setBeginPoint(e);else c._beginNotePosition=e;"
-                    + "if(c.setEndPoint)c.setEndPoint(null);else c._endNotePosition=null;"
+                    + "c.setBeginPoint(e);c.setEndPoint(null);"
                     + "c.setShow(!0);c.drawV2()}catch(x){}"
                     + "t&&t({ok:!0})}),"
-                    + "P.registerHandler(\"wbSectionEnd\",function(e,t){var b=window.__wbSecBegin;"
-                    + "if(!b){t&&t({ok:false,error:'no_begin'});return}"
-                    + "window.__wbSecEnd=e;"
-                    // setCustomSection 内部先 waitForMeasure(终点小节)：远距离恢复时终点行还没布局，
-                    // 它会一直挂着（无超时），整页重建时又可能被 clearAllListeners reject；
-                    // 这两种失败路径下 setCustomSection 都不会写 _endNotePosition，于是只剩左括号。
-                    // 先把终点落到控制器上，drawV2 只画已布局的端点，剩下的交给 sectionRefresh 在行画出后补。
-                    + "var c;try{c=Z.MagicCustomSectionController.shareInstance}catch(x){"
-                    + "t&&t({ok:false,error:String(x)});return}"
-                    + "try{c._endNotePosition=e}catch(x){}"
-                    + "var p;try{p=c.setCustomSection(b,e)}catch(x){window.__wbSectionRollback(b,e);"
-                    + "t&&t({ok:false,error:String(x)});return}"
-                    + "Promise.resolve(p)"
-                    + ".then(function(r){"
-                    // waitForMeasure 期间用户可能已经取消选段（__wbSecBegin 被清）、重选起点或终点；
-                    // 旧结果回来时 setCustomSection 已经写过起终点，不能只丢弃回调。起终点任一身份
-                    // 已变都按当前状态恢复，避免旧段复活或覆盖新终点。
-                    + "if(window.__wbSecBegin!==b||window.__wbSecEnd!==e){"
-                    + "window.__wbSectionRestore(b,e);"
-                    + "t&&t({ok:false,error:'superseded'});return}"
-                    + "if(!(r&&r.success)){"
-                    + "window.__wbSectionRollback(b,e);"
-                    + "t&&t({ok:false,error:(r&&r.error)||'fail'});return}"
-                    // 新版删掉了 collectSectionKeys：段内音符集合改在这里按旧口径重算，
-                    // 否则 Java 的 mSecKeys 恒为 null，「段外定位」就永远放行。
-                    + "try{var p=D.VexFlowCache.getPart(\"P1\"),o=[];if(p){for(var L=p.listAllChordContainer(b,e),"
-                    + "i=0;i<L.length;i++){var q=p.getNotePositionFromChordContainer(L[i]);"
-                    + "q&&o.push(q.measure+\"|\"+q.offset+\"|\"+q.voice)}}"
-                    + "P.callHandler(\"onSectionKeys\",{keys:o,start:b,end:e})}catch(err){}"
-                    + "t&&t({ok:true})})"
-                    + ".catch(function(x){window.__wbSectionRollback(b,e);"
-                    + "t&&t({ok:false,error:String(x)})})}),"
-                    + "P.registerHandler(\"wbSectionClear\",function(e,t){window.__wbSecBegin=null;"
-                    + "window.__wbSecEnd=null;"
+                    + "P.registerHandler(\"wbSectionSet\",function(e,t){"
+                    + "try{var c=Z.MagicCustomSectionController.shareInstance;"
+                    + "c.setBeginPoint(e.start);c.setEndPoint(e.end);c.setShow(!0);"
+                    // drawV2 无参；端点行未布局时只画已就绪的一侧，其余交给 sectionRefresh。
+                    // 不要调 reloadCustomSectionElem：它只在常规 CustomSectionController 上，
+                    // Magic 控制器没有这个方法。
+                    + "try{c.drawV2()}catch(x){}"
+                    + "t&&t({ok:!0})}catch(x){t&&t({ok:!1,error:String(x)})}}),"
+                    + "P.registerHandler(\"wbSectionClear\",function(e,t){"
                     + "try{Z.MagicCustomSectionController.shareInstance.exitMode()}catch(x){}"
-                    + "t&&t({ok:true})}),";
+                    + "t&&t({ok:!0})});";
             app = app.replace(secAnchor, wbCompat + secAnchor);
-            Log.i(TAG, "wb* 兼容层已注入（选段 + 视口查询）");
+            Log.i(TAG, "选段兼容层已注入（起点预览 + 完整区间 + 视口查询）");
         } else {
-            Log.w(TAG, "wb* 兼容层未注入：找不到 confirmCustomSection 注册点");
-            missed.add("wb 兼容层");
+            Log.w(TAG, "选段兼容层未注入：找不到 confirmCustomSection 注册点");
+            missed.add("选段兼容层");
         }
 
         // ---- 补丁：结果只画红叉，符头一律黑色 ----
@@ -1151,8 +1112,8 @@ public class SheetView extends WebView {
     /**
      * 选段的**渐进绘制**：点第一下就画出左括号，点第二下再补右括号。
      *
-     * wbSectionBegin 兼容层把起点设进控制器并 drawV2；wbSectionEnd 再调用
-     * setCustomSection 画完整括号（drawV2 支持只有起点或只有终点）。
+     * wbSectionBegin 只把起点设进控制器并 drawV2；完整区间由
+     * {@link #sectionSet} 直接写入控制器起终点。
      */
     public void sectionBegin(int measure, int voice, int offset) {
         try {
@@ -1163,22 +1124,36 @@ public class SheetView extends WebView {
         }
     }
 
-    public void sectionEnd(int measure, int voice, int offset) {
+    /**
+     * 下发完整选段：起点 + 终点一次写入 2.7.0 的选段控制器。
+     *
+     * 终点小节尚未布局时 drawV2 会隐藏括号，但端点已经保存在控制器里；
+     * 监听者收到 {@link Listener#onSectionSet(boolean)} 后触发 sectionRefresh，
+     * 由既有重试在行画出后补画括号并补算段内音符集合。这里不调用
+     * setCustomSection handler，避免它把整段缓存、常规控制器反而没有终点。
+     */
+    public void sectionSet(int startMeasure, int startVoice, int startOffset,
+                           int endMeasure, int endVoice, int endOffset) {
         try {
-            send("wbSectionEnd", pos(measure, voice, offset), (ok, d) ->
-                    Log.i(TAG, "wbSectionEnd -> " + ok));
+            JSONObject bag = new JSONObject();
+            bag.put("start", pos(startMeasure, startVoice, startOffset));
+            bag.put("end", pos(endMeasure, endVoice, endOffset));
+            final Listener l = mListener;
+            send("wbSectionSet", bag, (ok, data) -> {
+                Log.i(TAG, "wbSectionSet -> " + ok + " " + data);
+                if (l != null) mUi.post(() -> l.onSectionSet(ok));
+            });
         } catch (Exception e) {
-            Log.e(TAG, "sectionEnd 失败", e);
+            Log.e(TAG, "sectionSet 失败", e);
         }
     }
 
     /**
      * 只重画控制器里已有的选段括号：不重设起终点、不确认、不碰 native 区间。
      *
-     * 端点行还没布局时，drawV2 取不到音符上下文会隐藏括号；
-     * 布局完成 / 跳转目标上屏 / 画面判稳后再调一次，把括号补回来。
-     * 端点已布局时顺带补算一次段内音符集合：恢复存档时 sectionEnd 可能
-     * 早于布局，首次收集可能为空，等这里端点就绪后再补全。
+     * 端点行还没布局时 `__wbSectionRedraw` 返回 deferred；布局完成 / 跳转目标上屏 /
+     * 画面判稳后再调一次，把括号补回来。端点就绪时顺带补算一次段内音符集合：
+     * 恢复存档时 sectionSet 可能早于布局，首次收集可能为空，等这里端点就绪后再补全。
      */
     public void sectionRefresh(java.util.function.Consumer<String> cb) {
         safeEval("(function(){return window.__wbSectionRedraw"
@@ -1190,15 +1165,13 @@ public class SheetView extends WebView {
     }
 
     /**
-     * 取消选段：清掉控制器的起终点，只重画选段层，不整页重排。
-     *
-     * 整页重绘会重排谱面、滚回曲首；exitMode 内部的 drawV2 只擦括号和段内高亮，
-     * 不动谱面布局。
+     * 取消选段：走控制器的 exitMode 清端点、重画括号层并复位内部位置；
+     * 不整页重绘，避免谱面重排、视口跳回曲首。
      */
     public void sectionClear() {
         try {
-            send("wbSectionClear", new JSONObject(), (ok, d) ->
-                    Log.i(TAG, "wbSectionClear -> " + ok));
+            send("wbSectionClear", new JSONObject(), (ok, data) ->
+                    Log.i(TAG, "wbSectionClear -> " + ok + " " + data));
         } catch (Exception e) {
             Log.e(TAG, "sectionClear 失败", e);
         }
@@ -1324,17 +1297,19 @@ public class SheetView extends WebView {
     /**
      * 演奏结束后在谱面上打结果标记 —— 这就是"错音展示"。
      *
-     * 数据来自 ufpFinish 的 vexflow JSON：
+     * 数据来自 ufpFinish 的 evaJson.detail，由 PlayerActivity.buildResultJson 整理成
+     * 渲染器 followPitch2 认的格式：
      * <pre>
      * pitches_info: [
      *   { pitch_cluster_position:{measure,voice,offset},
-     *     bias_type:"ok",                    // 音团级：ok / 节奏错
-     *     pitch:[ {key:"C4", bias_type:"miss", note_position:{...}},   // 漏弹
-     *             {key:"F4", bias_type:"extra"} ] }                     // 弹错（实际弹成这个音）
+     *     pitch:[ {key:"C4", bias_type:"miss"}, ... ] }
      * ]
      * </pre>
-     * 这里原样转成渲染器 followPitch2 认的 {voices:[{position,pitch:[{key,bias_type}]}]}，
-     * 由原版那套 FollowPitchController 自己画，但 buildHtml 里注入了两处补丁：
+     * 其中 miss 表示该音没弹到；实际弹错的音在 native detail 里是 extra，
+     * 但谱上没有对应符头：整团没有其它非 ok 时，buildResultJson 会把 extra 挂到
+     * 第一个有符头的音上；有其它非 ok 时保留原标记。
+     * 这里再转成 {voices:[{position,pitch:[{key,bias_type}]}]}，由原版那套
+     * FollowPitchController 自己画，但 buildHtml 里注入了两处补丁：
      *   - 符头色板全黑（不再把漏弹染灰、错音染红）；
      *   - drawPitchType 把所有非 ok 的 bias_type 归一成 wrong 并强制红色，
      *     于是弹错 / 漏弹 / 其它问题统一画一个红叉，ok 不画任何符号。

@@ -178,7 +178,7 @@ public class PlayerActivity extends Activity {
     private int mSecEndM = -1, mSecEndO = 0, mSecEndV = 0;
     /**
      * 渲染器上报的「段内音符集合」("measure|offset|voice")，null = 还没收到；
-     * 空集 = 恢复时端点尚未布局，等 sectionRefresh 补算。
+     * 空集 = 已上报但段内没有可标记音符，同样不参与段外判断。
      * 这是唯一跨声部也正确的依据：渲染器按**真实时长**算（listAllChordContainer），
      * 左右手天然一致；而 offset 只是"声部内序号"，左右手各自编号，单独比必然出错。
      */
@@ -698,6 +698,16 @@ public class PlayerActivity extends Activity {
                         && end.optInt("voice", -1) == mSecEndV;
             }
 
+            @Override
+            public void onSectionSet(boolean ok) {
+                if (!ok || uiGone()) return;
+                // 完整区间已写入控制器；终点未布局时 drawV2 不会立刻出括号，
+                // 交给 sectionRefresh 补画并回算段内音符集合。
+                mSectionRefreshRetry = 0;
+                markSectionRefreshDirty();
+                refreshActiveSection();
+            }
+
             public void onSheetRendered() {
                 Log.i(TAG, "曲谱渲染完成");
                 // 同上：按返回后渲染才收尾是常态（大谱面要好几秒），别再往下走
@@ -719,7 +729,7 @@ public class PlayerActivity extends Activity {
                 // 试听/演奏中由 restoreSavedState() 内部跳过，但**不能因此放弃**：
                 // 试听按停后还会再触发一次恢复（见 togglePlay / onError）。
                 restoreSavedState();
-                // 选段端点行可能还没布局，drawV2 会隐藏括号；布局完成后再补画一次。
+                // 选段端点行可能还没布局，__wbSectionRedraw 会返回 deferred；布局完成后再补画一次。
                 refreshActiveSection();
                 // 这个回调**不代表** DOM 已经稳定（真机实测它常常紧跟首屏几毫秒才来，
                 // 八次进谱只来一次，大谱面可能报完成时 DOM 还在变），
@@ -1570,11 +1580,11 @@ public class PlayerActivity extends Activity {
         mSecEndM = m; mSecEndO = o; mSecEndV = v;
         mSecOn = true;
         mSecPicking = false;
-        // 段内音符集合由渲染器的 wbSectionEnd 在 setCustomSection 完成后回算并回调。
+        // 段内音符集合由渲染器的 __wbSectionRedraw 在终点行布局完成后回算并回调。
         // 先清空，免得沿用上一段选段的旧集合。
         mSecKeys = null;
-        // 第二个点：补上右括号（左括号上一步已经画好了）
-        mSheet.sectionEnd(m, v, o);
+        // 第二个点：一次下发完整区间；终点行未布局时由 sectionRefresh 补画。
+        mSheet.sectionSet(mSecStartM, mSecStartV, mSecStartO, m, v, o);
         mSectionBtn.setState("ic_sheet_section_off.png", "取消选段");
         setSectionPickingUi(false);
         syncPlaySection();   // native 合成层裁到段尾
@@ -1668,29 +1678,8 @@ public class PlayerActivity extends Activity {
 
             final java.util.Set<String> keys = mSecOn ? mSecKeys : null;
 
-            // 预扫：记下所有 "弹了谱上没有的音"（extra）发生在哪一拍。
-            // UFP 判定错音的方式是「期望音 miss + 实际音 extra」，两段记录 offset 相同
-            // （voice 可能不同：左右手各报一份），据此把对应的 miss 升级成 wrong
-            // 便于日志统计弹错的数量。谱面上现在不区分错音/漏弹：
-            // 渲染器补丁会把所有非 ok 统一画成红叉。
-            java.util.Set<String> extraAt = new java.util.HashSet<>();
-            for (int i = 0; i < detail.length(); i++) {
-                org.json.JSONObject it = detail.optJSONObject(i);
-                if (it == null) continue;
-                org.json.JSONObject pos = it.optJSONObject("position");
-                org.json.JSONArray ps = it.optJSONArray("pitch");
-                if (pos == null || ps == null) continue;
-                for (int j = 0; j < ps.length(); j++) {
-                    org.json.JSONObject p = ps.optJSONObject(j);
-                    if (p != null && "extra".equals(p.optString("bias_type", ""))) {
-                        extraAt.add(tickKey(pos));
-                        break;
-                    }
-                }
-            }
-
             org.json.JSONArray out = new org.json.JSONArray();
-            int kept = 0, outside = 0, rest = 0, upgraded = 0;
+            int kept = 0, outside = 0, rest = 0, wrongBeats = 0;
             java.util.Map<String, Integer> biasCount = new java.util.TreeMap<>();
             for (int i = 0; i < detail.length(); i++) {
                 org.json.JSONObject it = detail.optJSONObject(i);
@@ -1710,26 +1699,39 @@ public class PlayerActivity extends Activity {
                     outside++;
                     continue;
                 }
-                final boolean wrongHere = extraAt.contains(tickKey(pos));
                 org.json.JSONArray pitch = new org.json.JSONArray();
+                String firstHeadKey = null;
+                boolean hasExtra = false, hasNonOk = false;
                 for (int j = 0; j < ps.length(); j++) {
                     org.json.JSONObject p = ps.optJSONObject(j);
                     if (p == null) continue;
                     String key = p.optString("key", "");
                     if (key.isEmpty() || "rest".equals(key)) continue;   // 休止符没有符头
                     String bt = p.optString("bias_type", "ok");
-                    if ("extra".equals(bt)) continue;   // 谱上没有这颗音，没符头可染色
-                    if ("miss".equals(bt) && wrongHere) {
-                        bt = "wrong";                    // 这一拍弹了，但弹的不是它 → 错音
-                        upgraded++;
-                    }
+                    if ("extra".equals(bt)) { hasExtra = true; continue; } // 没有符头，见下
+                    if (!"ok".equals(bt)) hasNonOk = true;
+                    if (firstHeadKey == null) firstHeadKey = key;
                     Integer cn = biasCount.get(bt);
                     biasCount.put(bt, cn == null ? 1 : cn + 1);
                     pitch.put(new org.json.JSONObject()
                             .put("key", key)
                             .put("bias_type", bt));
                 }
-                if (pitch.length() == 0) {                    // 整个音团都是休止符 / 只有 extra
+                // extra 是实际弹错、谱上没有对应符头的音；整团没有其它非 ok 时，
+                // 挂到第一个有符头的音上，给红叉一个落点；有其它非 ok 时保留原标记。
+                // extra 仍按拍计数，挂载本身不能再改计数，否则「弹错拍」和
+                // 「bias 分布」两个数字会对不上。
+                if (hasExtra) {
+                    wrongBeats++;
+                    Integer ce = biasCount.get("extra");
+                    biasCount.put("extra", ce == null ? 1 : ce + 1);
+                }
+                if (hasExtra && !hasNonOk && firstHeadKey != null) {
+                    pitch.put(new org.json.JSONObject()
+                            .put("key", firstHeadKey)
+                            .put("bias_type", "extra"));
+                }
+                if (pitch.length() == 0) {                    // 整个音团都是休止符 / 只剩 extra
                     rest++;
                     continue;
                 }
@@ -1739,7 +1741,7 @@ public class PlayerActivity extends Activity {
                 kept++;
             }
             if (kept == 0) return vexflowJson;
-            Log.i(TAG, "bias 分布: " + biasCount + "（miss→wrong " + upgraded + "）");
+            Log.i(TAG, "bias 分布: " + biasCount + "（弹错拍 " + wrongBeats + "，保留 miss）");
             Log.i(TAG, "结果标记：来自 eva.detail，保留 " + kept + " 个音团"
                     + "，段外丢弃 " + outside + "，休止跳过 " + rest);
             return new org.json.JSONObject().put("pitches_info", out).toString();
@@ -1747,11 +1749,6 @@ public class PlayerActivity extends Activity {
             Log.w(TAG, "构造结果标记失败，退回原生 vexflow：" + t);
             return vexflowJson;
         }
-    }
-
-    /** 同一拍的标识：只用 measure + offset —— extra 与 miss 的 voice 可能不同（左右手各报一次）。 */
-    private static String tickKey(org.json.JSONObject pos) {
-        return pos.optInt("measure", -1) + "|" + pos.optInt("offset", 0);
     }
 
     /**
@@ -3279,8 +3276,9 @@ public class PlayerActivity extends Activity {
     }
 
     /**
-     * 恢复上次的选段：重画左右括号；段内音符集合先由 wbSectionEnd 回算上报，
-     * 端点行晚布局时再由 sectionRefresh 补算；并把光标/播放头放回上次的位置。
+     * 恢复上次的选段：重画左右括号；段内音符集合由 __wbSectionRedraw 在终点行
+     * 布局完成后回算，端点行晚布局时再由 sectionRefresh 补算；并把光标/播放头
+     * 放回上次的位置。
      *
      * 定位优先用上次的光标记（{@code cursor}），只有它不在段内（或无记录）时才回段首 ——
      * 选段只约束"能播的范围"，不约束"从哪儿开始练"。之后光标还能在段内自由移动，
@@ -3314,8 +3312,7 @@ public class PlayerActivity extends Activity {
         mSectionBtn.setState("ic_sheet_section_off.png", "取消选段");
         setSectionPickingUi(false);
         syncPlaySection();   // 恢复存档里的选段也要下发 native 区间
-        mSheet.sectionBegin(sm, sv, so);
-        mSheet.sectionEnd(em, ev, eo);
+        mSheet.sectionSet(sm, sv, so, em, ev, eo);
 
         // 定位点：上次光标在段内就用它，否则回段首。
         // 目标行还没布局时不要先发起滚动：此时文档高度只到已画的行，滚动会被
@@ -3391,9 +3388,12 @@ public class PlayerActivity extends Activity {
                 // 恢复不了。重下发一次端点；之后仍等渲染/判稳事件补画，不空转。
                 Log.w(TAG, "选段端点丢失，重下发 " + mSecStartM + "/" + mSecStartV + "/" + mSecStartO
                         + " -> " + mSecEndM + "/" + mSecEndV + "/" + mSecEndO);
-                if (mSecStartM >= 0) mSheet.sectionBegin(mSecStartM, mSecStartV, mSecStartO);
-                if (mSecEndM >= 0) mSheet.sectionEnd(mSecEndM, mSecEndV, mSecEndO);
-                mSectionRefreshDirty = true;
+                if (mSecStartM >= 0 && mSecEndM >= 0) {
+                    mSheet.sectionSet(mSecStartM, mSecStartV, mSecStartO,
+                            mSecEndM, mSecEndV, mSecEndO);
+                } else if (mSecStartM >= 0) {
+                    mSheet.sectionBegin(mSecStartM, mSecStartV, mSecStartO);
+                }
             } else if (deferred && hasSectionMarks()) {
                 if (++mSectionRefreshRetry > 5) {
                     // 端点行迟迟不布局（极端情况）时别无限每 800ms 调一次 JS：
@@ -3969,7 +3969,7 @@ public class PlayerActivity extends Activity {
      */
     private boolean outsideSection(int measure, int offset, int voice) {
         if (!mSecOn || mSecStartM < 0) return false;
-        // 空集和“还没收到”一样处理：恢复存档时 sectionEnd 可能早于布局，
+        // 空集和“还没收到”一样处理：恢复存档时 sectionSet 可能早于布局，
         // 首次上报为空集，不能把段内音符全部判成段外。
         if (mSecKeys == null || mSecKeys.isEmpty()) return false;
         String key = sectionKey(measure, offset, voice);

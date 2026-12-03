@@ -175,9 +175,9 @@ python tools/deploy.py --apk-only --serial <serial>
 
 `SheetView.buildHtml()` 内联 `sheet_show.html`、`jsbridge.js`、`sheet_show.js` 和补丁。这里改坏会导致整页空白。
 
-渲染器与 `libsfeALG-lib-jni.so`、`algo_kit` 模型均取自参照 App 2.7.0；该版 JNI 是纯增量，新增 `clearTfModelsChecked` / `getModelLifecycleVersion`，旧符号全保留。它删掉了 `wbSectionBegin/End/Clear`、`wbMeasureVisible`（选段改由 `MagicCustomSectionController` 内部驱动），`buildHtml` 里有一段兼容层按旧语义把它们注册回来，并在选段完成后用 `listAllChordContainer` 重算段内音符集合、回调 `onSectionKeys`（2.7.0 删掉了 `collectSectionKeys`，不补的话「段外定位拦截」会永远放行）。同一段可能因中间行晚布局而分多次回调，按 `start/end` 端点身份合并；首次的空/残缺集合不能把后续补全的段内音符挡在段外。
+渲染器与 `libsfeALG-lib-jni.so`、`algo_kit` 模型均取自参照 App 2.7.0；该版 JNI 是纯增量，新增 `clearTfModelsChecked` / `getModelLifecycleVersion`，旧符号全保留。它删掉了 `wbSectionBegin/End/Clear`、`wbMeasureVisible`（选段绘制由 `MagicCustomSectionController` 负责），`buildHtml` 的选段兼容层保留 `wbSectionBegin` 起点预览、`wbSectionSet` 完整区间、`wbSectionClear` 取消和 `wbMeasureVisible` 视口查询；完整选段直接写控制器起终点，不调用 `setCustomSection` handler，也不依赖 `customSectionCache`。`__wbSectionRedraw` 负责端点行晚布局后的补画，并用 `listAllChordContainer` 重算段内音符集合、回调 `onSectionKeys`（2.7.0 删掉了 `collectSectionKeys`，不补的话「段外定位拦截」会永远放行）。同一段可能因中间行晚布局而分多次回调，按 `start/end` 端点身份合并；首次的空/残缺集合不能把后续补全的段内音符挡在段外。
 
-`wbSectionEnd` 必须**先把终点写进 `_endNotePosition`、再调 `setCustomSection`**：后者内部先 `waitForMeasure(终点小节)`，远距离恢复时那一行还没布局，等待会一直挂着（无超时）或整页重建时被 reject，两条路径都不会写 `_endNotePosition`，结果只剩左括号、`sectionRefresh` 永远返回 `deferred(begin=ready,end=none)`。等待期间用户若取消选段、重选起点或终点，旧 Promise 回写时按当前 `__wbSecBegin` / `__wbSecEnd` 身份处理：控制器仍停在旧段时擦掉，已有新起点/新终点则恢复当前端点，避免括号在清除后复活或覆盖新端点。`setCustomSection` 返回失败或 reject 时，预写的终点要回滚掉；若同一段已有新终点则保留新终点，不能把非法终点画成右括号，也不能把后来的合法终点擦掉。
+完整选段不再注册 `wbSectionEnd`，也不维护 `__wbSecBegin` / `__wbSecEnd` 或 Promise 回滚：`sectionSet` 一次下发 `wbSectionSet`，控制器端点立即写入；终点行未布局时由 `onSectionSet` 触发 `sectionRefresh` 重试，行画出后补画并回算段内音符集合。取消走 `wbSectionClear`，由控制器 `exitMode` 同时清端点、重画括号层。
 
 2.7.0 把点击回调的入口条件收紧成 `"none"===gState.sectionMode`；只有 `adjustSheetSections` 会写 `gState.sectionMode`，本页不调用它，`sectionMode` 恒为默认 `"none"`（`sendInitPage` 传的 `mode:"preview"` 只影响 UI，不写这个字段），点击走的是多休止符/普通音符的分支，直接回调 `onNoteClick2`，不要另加 `preview` 放行补丁。`isPositionInSelectedSection` 只出现在 `show` 模式的 `clickPlay` 分支，本页不会走到。
 
@@ -185,7 +185,7 @@ python tools/deploy.py --apk-only --serial <serial>
 
 - 改渲染器 JS（`sheet_show.js` / `jsbridge.js`）或 `sheet_show.html` 后跑 `python tools/check_sheet_patches.py`：内含 `node --check` 语法校验（没装 node 会跳过并提示）与补丁锚点校验；`build.sh` 每次构建也会先跑，任一失败即中止。`buildHtml` 运行期未命中同样直接抛错（不是只打日志）。
 - 改 `buildHtml` 里的补丁匹配串时同步更新 `tools/check_sheet_patches.py` 的 `PATCHES` 清单，否则构建期校验查的仍是旧锚点、照样通过，直到启动时才以空白页暴露。当前共 24 个锚点。
-- 换渲染器前先确认 `wb*` 兼容层仍打得进去；2.7.0 之后若再升级，兼容层实际依赖 `MagicCustomSectionController` 的 `_beginNotePosition` / `_endNotePosition` 字段、`setCustomSection` / `drawV2` / `setShow` / `exitMode`，以及 `VexFlowCache` 的 `getChordContainerContextByNotePosition` / `listAllChordContainer` / `getNotePositionFromChordContainer`。
+- 换渲染器前先确认选段兼容层仍打得进去；2.7.0 之后若再升级，兼容层依赖 `MagicCustomSectionController` 的 `setBeginPoint` / `setEndPoint` / `beginNotePosition` / `endNotePosition` / `drawV2`（无参）/ `setShow` / `exitMode`，以及 `VexFlowCache` 的 `getChordContainerContextByNotePosition` / `listAllChordContainer` / `getNotePositionFromChordContainer`。`reloadCustomSectionElem` 属于常规 `CustomSectionController`，这个控制器上没有，不要调。
 - `callHandler` 对书签/评论/录音/练习分级/VIP 引导等通知类回调直接回成功（拒绝会变成 promise rejection 噪音）；选段相关的 6 个只打日志。真正的未知 action 仍走 default 拒绝，便于发现新接口。
 - Java→JS 明文 JSON 在桥接前保护 `%`，避免原桥 `decodeURIComponent` 抛 `URIError`；UTF-8 使用 `TextDecoder`。
 - 光标统一使用 `#sheet-cursor-preview` 金色胶囊；只有一套位置状态和一条阅读存档。
@@ -198,7 +198,7 @@ python tools/deploy.py --apk-only --serial <serial>
 - 恢复/跳转到未渲染位置时显示载入卡；跳转以目标小节的布局坐标进入视口为完成判据，恢复以目标行画出、强制滚动后的 `queryMeasureReadyAfterScroll` 结果或光标落位为判据，并提供取消与完整状态回滚。
 - 恢复远跳时，目标行未布局前不要滚动、不要采信 `wbMeasureVisible` 的 y（可能返回曲首附近的临时坐标）；目标行画出后先发起一次目标滚动。`wbMeasureVisible` 可能只回行内 y（`y*zoom` 明显小于 `scrollY`），恢复强制滚动后用 `y*zoom + scrollY` 还原；光标已落到目标但坐标仍判 false 时按落位解锁。
 - 恢复或远跳转后选段端点行可能晚布局：`sectionRefresh` 只重画现有括号，端点就绪时用 `listAllChordContainer` 补算段内音符集合（2.7.0 已删掉 `collectSectionKeys`）；空集/未到时不判段外，起终点始终放行。
-- 选段补画 dirty 只在 `beginJumpWait` / `restoreSection` 标记；新增整页重建入口必须在那里补标记。deferred 重试上限 5 次（每 800ms 一次），超了保留 dirty、只等渲染事件。
+- 选段补画 dirty 由 `onSectionSet`（完整区间回调）、`beginJumpWait` / `restoreSection` 标记；新增整页重建入口必须在那里补标记。deferred 重试上限 5 次（每 800ms 一次），超了保留 dirty、只等渲染事件。
 - 迟到 JS 回调必须校验当前目标身份；Activity 销毁后不得继续触达 listener。
 
 ### 结果与存档
