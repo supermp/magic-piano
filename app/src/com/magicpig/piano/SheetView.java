@@ -190,13 +190,11 @@ public class SheetView extends WebView {
     /**
      * 渲染器当前实际 zoom（drawSheet 回执里的 current_zoom）。
      *
-     * ⚠ 兜底值必须是 {@link #mExpectedZoom}（我们自己下发给 initPage 的那个），
-     * **不能是 1.0**：回执万一没带 current_zoom / 解析失败，用 1.0 会让
-     * `queryMeasureReady` 里 `y * zoom` 放大 2 倍多，目标小节会一直判"不在视口"，
-     * 恢复只能等光标落位或超时兜底，跳转也会久等。
+     * 试听跟随的可见性判据仍按布局坐标 + zoom 计算，所以必须记住实际 zoom；
+     * 回执缺失/非法时退回 {@link #mExpectedZoom}，不要按 1.0 放大。
      */
     private double mSheetZoom = 1.0;
-    /** 最近一次下发给渲染器的 zoom（initPage 里算出来的），给上面的兜底用 */
+    /** 最近一次下发给渲染器的 zoom（initPage 里算出来的），用于核对 drawSheet 回执 */
     private double mExpectedZoom = 1.0;
     /** 最后一次光标所在小节（-1 = 还没定位过） */
     private int mLastMeasure = -1;
@@ -662,7 +660,7 @@ public class SheetView extends WebView {
         // MagicCustomSectionController 负责。这里只补必要能力：
         //   - wbSectionBegin：画起点预览；
         //   - wbSectionSet：起终点一次性写入控制器（不维护第二套端点状态）；
-        //   - wbMeasureVisible：给试听跟随判断视口；
+        //   - wbMeasureVisible：给试听跟随返回布局坐标，给跳转/恢复返回谱行屏幕 CSS 坐标；
         //   - __wbSectionRedraw：端点行晚布局后补画并补算段内音符集合。
         // 不调用 setCustomSection handler：它走常规 CustomSectionController，终点未布局时
         // 整段会先进 customSectionCache，控制器反而没有终点，sectionRefresh 会误判成
@@ -672,16 +670,31 @@ public class SheetView extends WebView {
         if (app.contains(secAnchor)) {
             String wbCompat =
                     "P.registerHandler(\"wbMeasureVisible\",function(e,t){var sy=window.scrollY||0,"
-                    + "h=window.innerHeight||0;try{var part=D.VexFlowCache.getPart(\"P1\");var pos=null;"
-                    + "try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:e.voice||0,"
-                    + "offset:e.offset||0},0)}catch(x){}"
-                    + "if(!pos){try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:e.voice||0,"
-                    + "offset:0},0)}catch(x){}"
-                    + "if(!pos){try{pos=part.getTopOrBottomPosition({measure:e.measure,voice:0,"
-                    + "offset:0},0)}catch(x){}}}var y=pos&&pos.y!=null?pos.y:-1;"
-                    + "t({ok:!0,y:Math.round(y),sy:Math.round(sy),h:Math.round(h),"
-                    + "vis:!!(!pos||(y>=sy&&y<=sy+h))})}catch(err){t({ok:!0,vis:!0,"
-                    + "err:String(err)})}}),"
+                    + "h=window.innerHeight||0,y=-1,b=-1,ly=-1,found=!1;"
+                    + "try{var part=D.VexFlowCache.getPart(\"P1\");"
+                    + "var pos=null;try{pos=part.getTopOrBottomPosition("
+                    + "{measure:e.measure,voice:e.voice||0,offset:e.offset||0},0)}catch(x){}"
+                    + "if(!pos){try{pos=part.getTopOrBottomPosition("
+                    + "{measure:e.measure,voice:e.voice||0,offset:0},0)}catch(x){}}"
+                    + "if(!pos){try{pos=part.getTopOrBottomPosition("
+                    + "{measure:e.measure,voice:0,offset:0},0)}catch(x){}}"
+                    + "if(pos&&pos.y!=null)ly=pos.y;"
+                    + "var row=null;try{var ri=part.getRowIndexWithMeasureIndex(e.measure);"
+                    + "if(ri>=0)row=part.getMeasureRow(ri)}catch(x){}"
+                    + "var el=row&&row._svgElement?row._svgElement:null;"
+                    + "if(!el){var noteAt=function(m,v,o){try{var ctx=part."
+                    + "getChordContainerContextByNotePosition({measure:m,voice:v,offset:o});"
+                    + "return ctx&&ctx.chordContainer?ctx.chordContainer.vfNote():null}"
+                    + "catch(x){return null}};"
+                    + "var note=noteAt(e.measure,e.voice||0,e.offset||0)"
+                    + "||noteAt(e.measure,e.voice||0,0)||noteAt(e.measure,0,0);"
+                    + "el=note&&note.attrs?note.attrs.el:null;}"
+                    + "if(el){var r=el.getBoundingClientRect();"
+                    + "if(r&&(r.width>0||r.height>0)){y=r.top;b=r.bottom;found=!0}}"
+                    + "}catch(x){}var vis=found?(b>=0&&y<=h):!0;"
+                    + "t({ok:!0,found:found,y:Math.round(y),b:Math.round(b),h:Math.round(h),"
+                    + "vis:vis,ly:Math.round(ly),sy:Math.round(sy)})"
+                    + "}),"
                     + "P.registerHandler(\"wbSectionBegin\",function(e,t){"
                     // drawV2 只要控制器有起点就画左括号（中间高亮要起终点都有）。
                     + "try{var c=Z.MagicCustomSectionController.shareInstance;"
@@ -1180,22 +1193,26 @@ public class SheetView extends WebView {
     /**
      * 查询某个音符位置当前是否在视口里（异步）。
      * 试听中用它判断"播放位置还看得见吗"：看得见就继续跟随，看不见才暂停。
+     *
+     * 这里仍用渲染器的布局坐标（`ly`）乘以实际 zoom，再和 CSS 的 `scrollY` 比较；
+     * 布局坐标不依赖谱行是否已挂载，试听跟随不会因视口裁剪把已离开视口的行误判成
+     * “可见”。跳转/恢复的目标坐标判据走 {@link #queryMeasureReady} 的行节点屏幕坐标。
      */
     public void queryMeasureVisible(int measure, int voice, int offset,
                                     java.util.function.Consumer<Boolean> cb) {
         try {
             send("wbMeasureVisible", pos(measure, voice, offset), (ok, d) -> {
-                // wbMeasureVisible 返回未缩放坐标；直接拿 y 和 CSS 的 scrollY 比会受
-                // zoom 影响。定位不到音符时按“可见”兜底，避免播放跟随被误暂停。
                 boolean vis = true;
                 if (d instanceof JSONObject) {
                     JSONObject o = (JSONObject) d;
-                    int y = o.optInt("y", -1);
-                    if (y >= 0) {
+                    int ly = o.optInt("ly", -1);
+                    if (ly >= 0) {
                         int sy = o.optInt("sy", 0), h = o.optInt("h", 0);
                         double zoom = mSheetZoom > 0.05d ? mSheetZoom : mExpectedZoom;
-                        double yCss = y * zoom;
+                        double yCss = ly * zoom;
                         vis = yCss >= sy && yCss <= sy + h;
+                    } else if (o.optBoolean("found", false)) {
+                        vis = o.optBoolean("vis", true);
                     }
                 }
                 final boolean f = vis;
@@ -1222,74 +1239,33 @@ public class SheetView extends WebView {
     /**
      * 目标小节是否「渲染器能定位到，并且坐标落在视口内」。
      *
-     * ⚠ 跳转提前确认用这个；恢复强制滚动后用 {@link #queryMeasureReadyAfterScroll}。
-     * 两者都不能用 {@link #queryMeasureVisible}：后者的 JS 里
-     * `vis = !pos || (y 在视口内)` —— 定位不到节点（那一行还没布局/还没画出来）时
-     * 返回 **true**，那是给播放跟随兜底的语义；拿它判"恢复完成"会在目标行还不存在时
-     * 提前解锁，用户看到的还是曲首。
-     * 这里的判据：`y >= 0`（渲染器在布局缓存里找到了这颗音的坐标；不代表对应
-     * SVG 组一定已挂载）且 `y ∈ [scrollY, scrollY+innerHeight]`（坐标已经进入
-     * 可视区 —— scrollY 没变就说明滚动还没生效，继续等）。
+     * 判据只看 `wbMeasureVisible` 从目标小节所在谱行 `getBoundingClientRect()`
+     * 得到的屏幕坐标（行节点不可用时回退到音符节点）：`found` 为 true 表示节点
+     * 已挂载并可测量，`vis` 表示 top/bottom 与 WebView 视口有交集。不要再拿布局 y
+     * 乘 zoom 和 scrollY 比，两者的参照系并不总一致，会在目标已经上屏时仍判 false。
+     *
+     * 定位不到节点（那一行还没布局/还没挂载）时 `found=false`，不能单独作为
+     * 完成判据：跳转没有光标兜底，必须 `found && vis`；恢复允许滚动后用光标落位兜底。
      */
     public void queryMeasureReady(int measure, int voice, int offset,
                                   java.util.function.Consumer<Boolean> cb) {
         try {
-            // 首帧 drawSheet 回执（current_zoom）之前 mSheetZoom 还是初值，
-            // 用我们自己下发的 mExpectedZoom 兜底，别按 1.0 算。
-            final double zoom = mSheetZoom > 0.05d ? mSheetZoom : mExpectedZoom;
             send("wbMeasureVisible", pos(measure, voice, offset), (ok, d) -> {
                 boolean ready = false;
                 if (d instanceof JSONObject) {
                     JSONObject o = (JSONObject) d;
-                    int y = o.optInt("y", -1), sy = o.optInt("sy", 0), h = o.optInt("h", 0);
-                    // y 是未缩放坐标：乘 zoom 才是 CSS 像素。
-                    double yCss = y * zoom;
-                    ready = y >= 0 && yCss >= sy && yCss <= sy + h;
-                    // 跳转卡在"一直没上屏"时只能靠这行定位：y<0 = 渲染器还定位不到这颗音；
-                    // yCss 远比 sy+h 大 = zoom 与实际不符（判定永远为 false）。
-                    Log.d(TAG, "ready? m=" + measure + " y=" + y + " sy=" + sy + " h=" + h
-                            + " zoom=" + String.format("%.3f", zoom)
-                            + " yCss=" + Math.round(yCss) + " -> " + ready);
+                    boolean found = o.optBoolean("found", false);
+                    ready = found && o.optBoolean("vis", false);
+                    Log.d(TAG, "ready? m=" + measure + " found=" + found
+                            + " y=" + o.optInt("y", -1)
+                            + " b=" + o.optInt("b", -1)
+                            + " h=" + o.optInt("h", 0) + " -> " + ready);
                 }
                 final boolean f = ready;
                 if (cb != null) mUi.post(() -> cb.accept(f));
             });
         } catch (Exception e) {
             Log.e(TAG, "queryMeasureReady 失败", e);
-            if (cb != null) mUi.post(() -> cb.accept(false));
-        }
-    }
-
-    /**
-     * 强制滚到目标后再判可见：`wbMeasureVisible` 可能只返回目标行的行内 y
-     * （`y*zoom` 明显小于 `scrollY`），此时把 y 加上 scrollY 才是屏幕坐标；
-     * 若 y 本身已经是绝对坐标则保持原值。返回 false 时调用方还会用光标落位兜底。
-     * 仅恢复流程在强制滚动后使用。
-     */
-    public void queryMeasureReadyAfterScroll(int measure, int voice, int offset,
-                                             java.util.function.Consumer<Boolean> cb) {
-        try {
-            final double zoom = mSheetZoom > 0.05d ? mSheetZoom : mExpectedZoom;
-            send("wbMeasureVisible", pos(measure, voice, offset), (ok, d) -> {
-                boolean ready = false;
-                if (d instanceof JSONObject) {
-                    JSONObject o = (JSONObject) d;
-                    int y = o.optInt("y", -1), sy = o.optInt("sy", 0), h = o.optInt("h", 0);
-                    double yCss = y * zoom;
-                    boolean rowLocal = y >= 0 && sy > 0 && yCss < sy;
-                    double absY = rowLocal ? yCss + sy : yCss;
-                    ready = y >= 0 && absY >= sy && absY <= sy + h;
-                    Log.d(TAG, "ready? m=" + measure + " y=" + y + " sy=" + sy + " h=" + h
-                            + " zoom=" + String.format("%.3f", zoom)
-                            + " yCss=" + Math.round(yCss)
-                            + " local=" + rowLocal + " abs=" + Math.round(absY)
-                            + " -> " + ready);
-                }
-                final boolean f = ready;
-                if (cb != null) mUi.post(() -> cb.accept(f));
-            });
-        } catch (Exception e) {
-            Log.e(TAG, "queryMeasureReadyAfterScroll 失败", e);
             if (cb != null) mUi.post(() -> cb.accept(false));
         }
     }
@@ -1533,16 +1509,14 @@ public class SheetView extends WebView {
         mLastDrawnMeasure = -1;
         send("drawSheet", d, (ok, data) -> {
             Log.i(TAG, "drawSheet -> ok=" + ok + " " + data);
-            // 记下渲染器实际采用的 zoom：wbMeasureVisible 返回的 y 是**未缩放**的
-            // 谱面坐标，换算成 CSS 像素要用它（见 queryMeasureReady）。
-            // 回执没带 current_zoom / 给了非正值时退回 mExpectedZoom，
-            // 绝不能退回 1.0（见 mSheetZoom 的注释）。
+            // 回执里的 current_zoom 只用于核对下发的值；可见性判据已经不依赖 zoom。
+            // 回执没带 current_zoom / 给了非正值时退回 mExpectedZoom，不按 1.0 报。
             try {
                 JSONObject z = new JSONObject(String.valueOf(data));
                 double zz = z.optDouble("current_zoom", mExpectedZoom);
                 if (!(zz > 0.05d)) zz = mExpectedZoom;
                 mSheetZoom = zz;
-                Log.i(TAG, "渲染器 zoom=" + mSheetZoom
+                Log.i(TAG, "渲染器 zoom=" + String.format("%.3f", zz)
                         + (Math.abs(zz - mExpectedZoom) > 0.005 ? "（与请求值 "
                         + String.format("%.3f", mExpectedZoom) + " 有偏差）" : ""));
             } catch (Exception ignored) {

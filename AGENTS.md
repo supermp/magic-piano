@@ -175,7 +175,7 @@ python tools/deploy.py --apk-only --serial <serial>
 
 `SheetView.buildHtml()` 内联 `sheet_show.html`、`jsbridge.js`、`sheet_show.js` 和补丁。这里改坏会导致整页空白。
 
-渲染器与 `libsfeALG-lib-jni.so`、`algo_kit` 模型均取自参照 App 2.7.0；该版 JNI 是纯增量，新增 `clearTfModelsChecked` / `getModelLifecycleVersion`，旧符号全保留。它删掉了 `wbSectionBegin/End/Clear`、`wbMeasureVisible`（选段绘制由 `MagicCustomSectionController` 负责），`buildHtml` 的选段兼容层保留 `wbSectionBegin` 起点预览、`wbSectionSet` 完整区间、`wbSectionClear` 取消和 `wbMeasureVisible` 视口查询；完整选段直接写控制器起终点，不调用 `setCustomSection` handler，也不依赖 `customSectionCache`。`__wbSectionRedraw` 负责端点行晚布局后的补画，并用 `listAllChordContainer` 重算段内音符集合、回调 `onSectionKeys`（2.7.0 删掉了 `collectSectionKeys`，不补的话「段外定位拦截」会永远放行）。同一段可能因中间行晚布局而分多次回调，按 `start/end` 端点身份合并；首次的空/残缺集合不能把后续补全的段内音符挡在段外。
+渲染器与 `libsfeALG-lib-jni.so`、`algo_kit` 模型均取自参照 App 2.7.0；该版 JNI 是纯增量，新增 `clearTfModelsChecked` / `getModelLifecycleVersion`，旧符号全保留。它删掉了渲染器原生的 `wbSectionBegin/End/Clear` 和 `wbMeasureVisible`（选段绘制由 `MagicCustomSectionController` 负责），`buildHtml` 的选段兼容层自行注册 `wbSectionBegin` 起点预览、`wbSectionSet` 完整区间、`wbSectionClear` 取消和 `wbMeasureVisible` 视口查询；完整选段直接写控制器起终点，不调用 `setCustomSection` handler，也不依赖 `customSectionCache`。`__wbSectionRedraw` 负责端点行晚布局后的补画，并用 `listAllChordContainer` 重算段内音符集合、回调 `onSectionKeys`（2.7.0 删掉了 `collectSectionKeys`，不补的话「段外定位拦截」会永远放行）。同一段可能因中间行晚布局而分多次回调，按 `start/end` 端点身份合并；首次的空/残缺集合不能把后续补全的段内音符挡在段外。
 
 完整选段不再注册 `wbSectionEnd`，也不维护 `__wbSecBegin` / `__wbSecEnd` 或 Promise 回滚：`sectionSet` 一次下发 `wbSectionSet`，控制器端点立即写入；终点行未布局时由 `onSectionSet` 触发 `sectionRefresh` 重试，行画出后补画并回算段内音符集合。取消走 `wbSectionClear`，由控制器 `exitMode` 同时清端点、重画括号层。
 
@@ -195,8 +195,8 @@ python tools/deploy.py --apk-only --serial <serial>
 - deep traversal 常规每轮跑满 8ms 让出，跳转等待放宽到 128ms；渲染调度必须使用 setTimeout，不恢复 MessageChannel。
 - 注入的 `#viewer path,#viewer line{stroke-width:1}` 会盖掉所有 path/line 的 `stroke-width` **属性**（CSS 优先级高于 presentation attribute）。要给某个 path 自定义描边，必须同时写 inline style（`el.style.strokeWidth`），只设 `setAttribute("stroke-width", …)` 不生效 —— 选段端点就是靠补回 inline style 才恢复到旧版粗细的。
 - 常规渲染日志默认静默，错误（error/failed/failure/exception/fatal/crash）仍走 `console.error`；完整日志由调试会话打开（`SheetView.setRenderDebug` 注入 `window.__wbRenderDebug`），不要把逐行日志接回 Binder/UI 线程。
-- 恢复/跳转到未渲染位置时显示载入卡；跳转以目标小节的布局坐标进入视口为完成判据，恢复以目标行画出、强制滚动后的 `queryMeasureReadyAfterScroll` 结果或光标落位为判据，并提供取消与完整状态回滚。
-- 恢复远跳时，目标行未布局前不要滚动、不要采信 `wbMeasureVisible` 的 y（可能返回曲首附近的临时坐标）；目标行画出后先发起一次目标滚动。`wbMeasureVisible` 可能只回行内 y（`y*zoom` 明显小于 `scrollY`），恢复强制滚动后用 `y*zoom + scrollY` 还原；光标已落到目标但坐标仍判 false 时按落位解锁。
+- 恢复/跳转到未渲染位置时显示载入卡；跳转/恢复以 `wbMeasureVisible` 从目标谱行（必要时回退音符节点）测得的屏幕坐标与视口有交集、且节点已挂载为完成判据；恢复同样走这条判据，并保留光标落位兜底、取消与完整状态回滚。试听跟随仍用布局坐标 `ly*zoom` 与 `scrollY` 比较，不依赖谱行是否挂载。
+- 恢复远跳时，目标行未布局/未挂载前不要滚动、不要把 `wbMeasureVisible` 的 `found=false` 当作已完成；目标行画出后先发起一次目标滚动（首次滚动只以 `lastDrawnMeasure` 到达目标为条件，不以 `found/vis` 为前提，滚动前目标行通常未挂载），并**等一次重排再判**（`RESTORE_SETTLE_MS`）：滚动后立即拿到的回执可能仍反映滚动前的布局（或来自滚动前的查询），`found` 仍可能为 false，据此判定会直接掉进"光标已落位"的兜底分支，`vis` 主判据等于没生效。轮询按查询发出时刻丢弃滚动前的迟到回执。`wbMeasureVisible` 用目标谱行的 `getBoundingClientRect()`（行不可用时回退到音符节点）返回屏幕 CSS 坐标，不再用 `y*zoom` 与 `scrollY` 比较；光标已落到目标但坐标仍判 false 时按落位解锁。
 - 恢复或远跳转后选段端点行可能晚布局：`sectionRefresh` 只重画现有括号，端点就绪时用 `listAllChordContainer` 补算段内音符集合（2.7.0 已删掉 `collectSectionKeys`）；空集/未到时不判段外，起终点始终放行。
 - 选段补画 dirty 由 `onSectionSet`（完整区间回调）、`beginJumpWait` / `restoreSection` 标记；新增整页重建入口必须在那里补标记。deferred 重试上限 5 次（每 800ms 一次），超了保留 dirty、只等渲染事件。
 - 迟到 JS 回调必须校验当前目标身份；Activity 销毁后不得继续触达 listener。

@@ -57,14 +57,16 @@ public class PlayerActivity extends Activity {
      * 恢复要跳到的目标 {measure, voice, offset}；null = 非恢复流程。
      *
      * 正常解锁条件：目标行画出后先滚一次，随后坐标可见或光标已落到目标；
-     * 超时/渲染停滞另有兜底路径，不采信目标行未布局时的临时坐标。
+     * 超时/渲染停滞另有兜底路径，滚前目标行未挂载时的 `found=false` 不能单独当作已完成。
      */
     private int[] mRestoreTarget;
     /** 恢复/跳转解锁已确认（轮询成功或看门狗/判稳兜底） */
     private boolean mJumpConfirmed;
     private long mRestorePollStart;
     private long mRestoreLastScrollAttempt;
-    /** 目标行画出后是否已经发起过一次目标滚动（避免把目标行画出前的旧坐标当真） */
+    /** 最近一次"目标行画出后强制滚动"的时刻：滚动后等一次重排再判可见 */
+    private long mRestoreScrolledAt;
+    /** 目标行画出后是否已经发起过一次目标滚动（避免把目标行画出前的回执当成已可见） */
     private boolean mRestoreScrolledForTarget;
     /** 上一次轮询时渲染器画到的小节 + 时间戳：用来判"渲染是不是停了" */
     private int mRestoreLastDrawn = -1;
@@ -94,6 +96,12 @@ public class PlayerActivity extends Activity {
     /** 跳转发生后，等画面安静最多再等这么久（onSheetSettled 的兜底） */
     private static final int JUMP_QUIET_FALLBACK_MS = 8000;
     private static final int RESTORE_POLL_INTERVAL_MS = 500;
+    /**
+     * 强制滚动目标行之后，先等这么久再判可见。滚动后的第一批回执可能仍反映
+     * 滚动前布局（WebView 还没完成重排），`found` 也可能还是 false；直接把它
+     * 当成失败会把主判据整个跳过、落到"光标已落位"的兜底分支上。
+     */
+    private static final int RESTORE_SETTLE_MS = 600;
     /** 两个 loading（冷启动 / 恢复进度）共用：当前是否处于遮罩态 */
     private boolean mLoadingBusy;
     private SeekBar mSeek;
@@ -2573,14 +2581,10 @@ public class PlayerActivity extends Activity {
                     if (mResumeCursor != null) {
                         int[] c = mResumeCursor;
                         Log.i(TAG, "存档选段不可用，只恢复光标 " + c[0] + "/" + c[2] + "/" + c[1]);
-                        // 目标行还没布局时只记目标，不在这里滚动/摆光标，
-                        // 避免先滚到当前文档末尾再二次跳转。
+                        // 目标行还没布局时只记目标，不在这里滚动/摆光标；
+                        // 统一等轮询确认目标行已画出后再滚。
                         mRestoreTarget = new int[]{c[0], c[2], c[1]};
-                        boolean targetDrawn = mSheet.lastDrawnMeasure() >= c[0];
-                        mRestoreScrolledForTarget = targetDrawn;
-                        if (targetDrawn) {
-                            seekToNote(c[0], c[1], c[2], true);
-                        }
+                        mRestoreScrolledForTarget = false;
                     } else {
                         placeCursorAtStart();
                     }
@@ -2599,11 +2603,7 @@ public class PlayerActivity extends Activity {
                 int[] c = mResumeCursor;
                 Log.i(TAG, "载入上次光标位置 " + c[0] + "/" + c[2] + "/" + c[1]);
                 mRestoreTarget = new int[]{c[0], c[2], c[1]};
-                boolean targetDrawn = mSheet.lastDrawnMeasure() >= c[0];
-                mRestoreScrolledForTarget = targetDrawn;
-                if (targetDrawn) {
-                    seekToNote(c[0], c[1], c[2], true);
-                }
+                mRestoreScrolledForTarget = false;
                 keepCursorAlive();
                 markRestoreTargetAndPoll();
                 return;
@@ -2666,6 +2666,7 @@ public class PlayerActivity extends Activity {
         mRestoring = true;
         mRestoreTarget = null;
         mRestoreScrolledForTarget = false;
+        mRestoreScrolledAt = 0;
         // 载入框进度的起点：当前已经画到哪
         mWaitDrawnMeasure = mSheet != null ? mSheet.lastDrawnMeasure() : -1;
         // 停滞检测的起点（见 mRestorePollRun）：从"现在画到哪"开始计时
@@ -2746,8 +2747,8 @@ public class PlayerActivity extends Activity {
      * 记下恢复目标并启动"等跳转"轮询。
      *
      * 解锁条件（见 {@link #mRestoreTarget}）：目标行画出后先强制滚一次，再接受
-     * 「坐标可见」或「光标已落到目标」的回执；不采信目标行尚未布局时的临时坐标。
-     * 目标行画出前不滚动（文档高度不够，会先被夹到当前末尾再二次跳转）。
+     * 「坐标可见」或「光标已落到目标」的回执；不采信目标行尚未挂载时的
+     * `found=false` 回执。目标行画出前不滚动（文档高度不够，会先被夹到当前末尾再二次跳转）。
      */
     private void markRestoreTargetAndPoll() {
         if (uiGone() || mSheet == null) { endRestoring(); return; }
@@ -2764,8 +2765,8 @@ public class PlayerActivity extends Activity {
         mJumpConfirmed = false;
         mRestorePollStart = android.os.SystemClock.elapsedRealtime();
         mRestoreLastScrollAttempt = 0;
-        // 不在这里清 mRestoreScrolledForTarget：restoreSection / seekToNote 可能
-        // 已经在目标行可见时完成过一次滚动，下一次轮询不需要再滚一遍。
+        // 不在这里清 mRestoreScrolledForTarget：它由轮询在第一次真正滚动后置位，
+        // 标记"后续只需要确认可见性，不再重复滚"。
         Log.i(TAG, "恢复目标 = 第 " + AlgoEngine.get().measureNumber(mRestoreTarget[0]) + " 小节，等它确认");
         mUi.removeCallbacks(mRestorePollRun);
         mUi.postDelayed(mRestorePollRun, RESTORE_POLL_INTERVAL_MS);
@@ -2814,24 +2815,39 @@ public class PlayerActivity extends Activity {
             // 先排下一次轮询再发查询：万一 JS 回调丢了（WebView 忙到没回执），
             // 轮询也不能断，否则恢复锁就永远解不开了。
             mUi.postDelayed(mRestorePollRun, RESTORE_POLL_INTERVAL_MS);
-            // 恢复在目标行画出前不采信 y；画出后还会先强制滚一次再判。这里用
-            // afterScroll 版本兜住 wbMeasureVisible 可能返回行内 y 的情况。
-            mSheet.queryMeasureReadyAfterScroll(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], vis -> {
+            // 恢复在目标行画出前不采信坐标；画出后还会先强制滚一次再判。
+            final long issuedAt = android.os.SystemClock.elapsedRealtime();
+            mSheet.queryMeasureReady(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], vis -> {
                 if (!mRestoring || uiGone() || mRestoreTarget == null) return;
-                // 目标行还没画出来时，任何"可见"判定都不可信（布局缓存里可能只有
-                // 一个临时 cell，y 会是曲首附近），也不能滚动：文档高度只到已画的行，
-                // 滚动会被夹到当前末尾，等目标画出来后再滚就会形成两段跳。
+                // 查询是在滚动前发出的，回执晚到也不能代表滚动后的位置。
+                if (issuedAt < mRestoreScrolledAt) return;
+                // 目标行还没画出来时，行节点还没挂载，不能把 found=false 当成
+                // “已可见”，也不能滚动：文档高度只到已画的行，滚动会被夹到当前
+                // 末尾，等目标画出来后再滚就会形成两段跳。
                 if (drawn < mRestoreTarget[0]) {
                     mRestoreDrawnStuck = 0;
                     return;
                 }
-                // 目标行画出后**先强制滚一次**，再接受可见性回执。否则渲染器可能
-                // 先返回旧的曲首坐标让流程提前解锁，而 sectionRefresh 又把
-                // 视口拉回段首，最后停在目标之外的段落。
+                // 目标行画出后再滚。目标行在滚动前通常还没挂载，found 往往仍为 false，
+                // 因此不能用“目标已可见/文档高度已到目标”当滚动的先决条件。
                 if (!mRestoreScrolledForTarget) {
+                    if (vis) {
+                        // 目标行已经在视口里：只摆光标，不再滚视口。
+                        mRestoreScrolledForTarget = true;
+                        mRestoreScrolledAt = 0;
+                        mPlacingStart = true;
+                        try {
+                            placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], false);
+                        } finally {
+                            mPlacingStart = false;
+                        }
+                        Log.i(TAG, "恢复目标已在视口内，只摆光标不滚视口");
+                        return;
+                    }
                     mRestoreScrolledForTarget = true;
-                    mRestoreLastScrollAttempt = android.os.SystemClock.elapsedRealtime();
-                    Log.i(TAG, "目标行已画出，先滚到目标再判可见");
+                    mRestoreScrolledAt = android.os.SystemClock.elapsedRealtime();
+                    mRestoreLastScrollAttempt = mRestoreScrolledAt;
+                    Log.i(TAG, "目标行已画出，滚到目标后再判可见");
                     mPlacingStart = true;
                     try {
                         placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], true);
@@ -2840,15 +2856,22 @@ public class PlayerActivity extends Activity {
                     }
                     return;
                 }
-                // 光标目标已写入（lastMeasure 已等于目标）但渲染器坐标仍可能给出
-                // 行内/旧值；此时不再空转补滚，按光标已落位解锁。
+                // 滚动刚发出时，下一轮回执可能仍反映滚动前的布局：found 可能仍是 false
+                // （行还没重新挂载/尚未重排），拿它既不能判可见、也不能当"滚动失败"去补滚。
+                // 等一次重排（下一轮查询）再判，让 found/vis 反映滚动后的真实位置。
+                if (android.os.SystemClock.elapsedRealtime() - mRestoreScrolledAt
+                        < RESTORE_SETTLE_MS) {
+                    return;
+                }
+                // 光标目标已写入（lastMeasure 已等于目标）但目标行仍可能被视口
+                // 裁剪、坐标判不可见；此时不再空转补滚，按光标已落位解锁。
                 boolean cursorAtTarget = mSheet.lastMeasure() == mRestoreTarget[0];
                 if (!vis && cursorAtTarget) {
                     Log.i(TAG, "目标行已画出且光标已落到目标，按坐标偏差解锁");
                 }
                 if (!vis && !cursorAtTarget) {
-                    // 目标行**已经画出来了**，但连查 3 次都判"不在视口"：说明滚动没生效
-                    // （或判定用的 zoom 与实际不符）。继续每 2 秒补滚只是空转，直接解锁。
+                    // 目标行**已经画出来了**，但连续查 3 次都判不可见：说明滚动没生效
+                    // 或目标行被视口裁剪。继续每 2 秒补滚只是空转，直接解锁。
                     if (++mRestoreDrawnStuck >= 3) {
                         Log.w(TAG, "目标行已画出（第 "
                                 + AlgoEngine.get().measureNumber(mRestoreTarget[0])
@@ -2859,6 +2882,7 @@ public class PlayerActivity extends Activity {
                     long t = android.os.SystemClock.elapsedRealtime();
                     if (t - mRestoreLastScrollAttempt >= RESTORE_SCROLL_RETRY_MS) {
                         mRestoreLastScrollAttempt = t;
+                        mRestoreScrolledAt = t;
                         mPlacingStart = true;
                         try {
                             placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], true);
@@ -2879,7 +2903,7 @@ public class PlayerActivity extends Activity {
                 mUi.removeCallbacks(mForcePlaceRun);
                 mPlacingStart = true;
                 try {
-                    placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], true);
+                    placeCursorAt(mRestoreTarget[0], mRestoreTarget[1], mRestoreTarget[2], !vis);
                 } finally {
                     mPlacingStart = false;
                 }
@@ -3315,20 +3339,17 @@ public class PlayerActivity extends Activity {
         mSheet.sectionSet(sm, sv, so, em, ev, eo);
 
         // 定位点：上次光标在段内就用它，否则回段首。
-        // 目标行还没布局时不要先发起滚动：此时文档高度只到已画的行，滚动会被
-        // 夹到当前末尾（长谱表现为先跳到目标前的某一截，再跳回目标）。
         int tm = sm, to = so, tv = sv;
         if (cursor != null && cursor[0] >= sm && cursor[0] <= em) {
             tm = cursor[0];
             to = cursor[1];
             tv = cursor[2];
         }
-        boolean targetDrawn = mSheet.lastDrawnMeasure() >= tm;
-        // 先记恢复目标：目标行还没布局时不能发 moveCursor（moveCursor 本身也带
-        // 一次滚动，会把视口夹到当前文档末尾）。等行画出来再由轮询滚过去。
+        // 目标行还没布局时不要先发起滚动：此时文档高度只到已画的行，滚动会被
+        // 夹到当前末尾（长谱表现为先跳到目标前的某一截，再跳回目标）。统一交给
+        // markRestoreTargetAndPoll：等目标行画出后再滚一次。
         mRestoreTarget = new int[]{tm, tv, to};
-        mRestoreScrolledForTarget = targetDrawn;
-        if (targetDrawn) placeCursorAt(tm, tv, to, true);
+        mRestoreScrolledForTarget = false;
         Log.i(TAG, "恢复选段 " + sm + "/" + sv + "/" + so + " -> " + em + "/" + ev + "/" + eo
                 + "，光标回到 " + tm + "/" + tv + "/" + to);
         return true;
