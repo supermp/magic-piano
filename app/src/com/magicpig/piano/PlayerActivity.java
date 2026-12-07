@@ -150,28 +150,27 @@ public class PlayerActivity extends Activity {
 
     /** UFP 演奏会话是否在跑（停止/收尾要靠它判断） */
     private boolean mUfpRunning = false;
-    /** 播放位置当前是否还在视口里（看得见就继续跟随） */
+    /** 演奏光标当前是否还在视口里（看不见且用户停手够久就把视口拉回光标） */
     private boolean mPlayPosVisible = true;
-    /** 起播后的第一次光标允许滚动到光标那一行，之后不再滚 */
+    /** 试听起播 / 播放中跳转后的第一帧强制滚一次（forceScroll），其余帧交给渲染器自己判断 */
     private boolean mPreviewScrollPending = false;
-    /** 最后一次用户动作（滚动/点击）的时刻；超过 IDLE_RESUME_MS 没动作就拉回播放位置 */
+    /** 最后一次用户动作（滚动/点击）的时刻；演奏超过 IDLE_RESUME_MS 没动作就拉回光标 */
     private long mLastUserActionMs = 0;
-    /** 上一次查询"播放位置可见吗"的时间（节流 250ms） */
+    /** 上一次查询"演奏光标还在视口里吗"的时间（节流 TRIAL_QUERY_MS） */
     private long mLastVisibleQueryMs = 0;
-    private static final long VISIBLE_QUERY_MS = 250;
-    /** 演奏中查"光标还在视口里吗"的间隔：比试听宽，避免和光标下发抢 WebView */
+    /** 演奏中查"光标还在视口里吗"的间隔：不能太密，避免和每帧光标下发抢 WebView */
     private static final long TRIAL_QUERY_MS = 500;
     /** 连续多少次查到"看不见"才真的暂停跟随（单次抖动不算，实测可见性会在边缘处跳变） */
     private int mInvisibleHits = 0;
     private static final int INVISIBLE_HITS_PAUSE = 3;
     /**
-     * 起播/跳转之后的"跟随宽限期"：这段时间里不因为可见性查询而暂停跟随。
-     * 因为跳转后谱面要滚动过去，滚动动画期间位置本来就在视口外，
-     * 若照常判定会连着几次判"看不见" → 暂停 → 光标卡在半路。
+     * 演奏拉回视口之后的"跟随宽限期"：这段时间里不因为可见性查询而暂停跟随。
+     * 因为滚动过去要时间，动画期间位置本来就在视口外，
+     * 若照常判定会连着几次判"看不见" → 又暂停 → 光标卡在半路。
      */
     private long mFollowGraceUntilMs = 0;
     private static final long FOLLOW_GRACE_MS = 1500;
-    /** 用户多久没动作就把视口拉回播放位置（毫秒） */
+    /** 演奏中用户多久没动作就把视口拉回光标（毫秒） */
     private static final long IDLE_RESUME_MS = 3000;
 
     /** 本进程内因 WebView 渲染进程消失而重建页面的次数（防反复重建死循环） */
@@ -1783,8 +1782,7 @@ public class PlayerActivity extends Activity {
      */
     private void rewindToStart(int m, int v, int o, boolean forceViewport) {
         AlgoEngine.get().movePlayheadTo(m, v, o);
-        mPlayPosVisible = true;
-        mPreviewScrollPending = true;   // 这一次允许滚回开头
+        mPreviewScrollPending = true;   // 引擎若还在播，这一帧强制滚回开头
         mFollowGraceUntilMs = SystemClock.elapsedRealtime() + FOLLOW_GRACE_MS;
         mCurMeasure = m;
         updateProgress(m, o, v, true);
@@ -1940,12 +1938,10 @@ public class PlayerActivity extends Activity {
         // 切完演奏态立刻把胶囊摆到起点，不等 1~3 秒建会话：否则用户点完演奏
         // 先看到"光标消失"，再突然出现在别处。
         //
-        // ⚠ 这一帧必须 forceScroll=true：试听起播靠
-        // mPreviewScrollPending + updateProgress 发一帧 forceScroll=true 的
-        // moveCursor，把光标所在小节顶到视口顶部 —— 用户把光标停在"只露半截"
-        // 的位置时，试听会把整行补齐。演奏侧若全用 forceScroll=false，又刚
-        // 碰过谱面落进 H5 的 2 秒触摸抑制窗口，这一行就永远补不齐。
-        // 这里对齐试听：起播强制跟一次，之后演奏中仍按老规矩不抢视口。
+        // ⚠ 这一帧必须 forceScroll=true：试听起播也是第一帧强制滚（见 togglePlay），
+        // 把光标所在小节顶到视口顶部 —— 用户把光标停在"只露半截"的位置时补齐整行。
+        // 演奏侧若全用 forceScroll=false，又刚碰过谱面落进 H5 的 2 秒触摸抑制窗口，
+        // 这一行就永远补不齐。起播强制跟一次，之后演奏中仍按老规矩不抢视口。
         mUi.postDelayed(() -> {
             if (uiGone() || !mTrialRunning) return;
             mSheet.moveCursor2(bm, bo, bv, mTrialNoteCursor, true, true);
@@ -3855,11 +3851,11 @@ public class PlayerActivity extends Activity {
             autoDismissRestore();
             mPlayBtn.setState("ic_sheet_preview_stop.png", "试听中");
             setPlaybackUi(true);
-            // 起播：先跟一次（滚到光标那行），之后只在播放位置还可见时继续跟随
-            mPlayPosVisible = true;
+            // 起播：第一帧强制把光标那行顶到视口顶部，之后每帧交给渲染器跟随
+            // （见 updateProgress）。退出演奏留下的非强制滚动冻结要先解掉，
+            // 否则这些跟随帧会被它吞掉，表现为"刚点试听那一下不跟随"。
             mPreviewScrollPending = true;
-            mLastUserActionMs = SystemClock.elapsedRealtime();
-            mFollowGraceUntilMs = mLastUserActionMs + FOLLOW_GRACE_MS;
+            mSheet.unfreezeAutoScroll();
             // 红叉保留到试听里也不清（同一套"下次注意"的提醒，见 startTrial）
             try {
                 if (mSecOn) {
@@ -3920,11 +3916,7 @@ public class PlayerActivity extends Activity {
             // 播放中（含起播排队中）就地切过去接着播：seekEpoch 会作废旧请求
             AlgoEngine.get().seekTo(measure, voice, offset, mProgress);
             // 跳转之后**必须**重新跟随并允许滚过去，否则光标会停在跳转前的位置不动
-            mPlayPosVisible = true;
-            mInvisibleHits = 0;
             mPreviewScrollPending = true;
-            mLastUserActionMs = SystemClock.elapsedRealtime();
-            mFollowGraceUntilMs = mLastUserActionMs + FOLLOW_GRACE_MS;
             // 引擎要等第一块 PCM 合成完才会回调进度（实测 0.5~1 秒），
             // 这段时间光标会滞留在旧位置 —— 干脆立刻摆到新位置，不等 ticker。
             mSheet.moveCursor(measure, offset, voice, true);
@@ -4099,6 +4091,8 @@ public class PlayerActivity extends Activity {
      *                     用户点的音一定已经在视口里，没有滚的理由。
      *                     回曲首/回段首/拖进度条这类"必须让它出现在画面里"
      *                     的场景传 true。
+     *                     只在**没在播**时生效：试听在播时每帧都走 followCursor，
+     *                     这个参数被忽略，滚不滚由渲染器自己判断。
      */
     private void updateProgress(int measure, int offset, int voice, boolean followScroll) {
         // 跳转（进度条/点谱面）的瞬间，引擎会先报一个 (-1,-1,-1) 的"位置未知"。
@@ -4117,8 +4111,7 @@ public class PlayerActivity extends Activity {
             mSeek.setProgress(measureToProgress(measure));
             setMeasureStatus(measure);
         }
-        // 谱面跟随：默认把光标挪到当前播放位置；只有起播那一次（以及用户
-        // 停手 3 秒后重新拉回时）允许滚动，其余时候只挪光标、不动视口。
+        // 谱面跟随：没在播时只挪光标、不动视口；在播时每帧都交给渲染器跟随。
         if (!AlgoEngine.get().isPlaying()) {
             // 没在播（点谱面/拖进度条定位）：只挪光标，不滚视口 —— 见 followScroll 说明。
             // ⚠ 长曲逐行渲染时这一发会在 WebView 队列里排 2~3 秒（实测 2.7s），
@@ -4127,38 +4120,13 @@ public class PlayerActivity extends Activity {
             mSheet.moveCursor(measure, offset, voice, followScroll);
             return;
         }
-        long now = SystemClock.elapsedRealtime();
-        if (now - mLastVisibleQueryMs >= VISIBLE_QUERY_MS) {
-            mLastVisibleQueryMs = now;
-            final int qm = measure, qo = offset, qv = voice;
-            mSheet.queryMeasureVisible(qm, qv, qo, vis -> {
-                if (vis) {
-                    mInvisibleHits = 0;
-                    mPlayPosVisible = true;
-                    return;
-                }
-                if (SystemClock.elapsedRealtime() < mFollowGraceUntilMs) {
-                    mInvisibleHits = 0;   // 正在滚过去的路上，不算"看不见"
-                    return;
-                }
-                if (++mInvisibleHits >= INVISIBLE_HITS_PAUSE) mPlayPosVisible = false;
-            });
-        }
-        if (mPlayPosVisible) {
-            boolean scroll = mPreviewScrollPending;
-            mPreviewScrollPending = false;
-            mSheet.moveCursor(measure, offset, voice, scroll);
-        } else if (now - mLastUserActionMs >= IDLE_RESUME_MS) {
-            // 用户滚走之后连续 3 秒没再动 → 拉回播放位置，继续跟随
-            mPreviewScrollPending = true;
-            mSheet.moveCursor(measure, offset, voice, true);
-            mPlayPosVisible = true;
-        } else {
-            // 位置暂时在视口外：**光标照常更新，只是不滚屏**。
-            // 不更新的话，要等 3 秒才会再动一次 —— 表现就是"光标卡在一个音符上，
-            // 过一会儿一下子跳过好几个音"。
-            mSheet.moveCursor(measure, offset, voice, false);
-        }
+        // 在播：和演奏态走**同一条**渲染器路径 —— 每帧把当前小节顶到视口顶部，
+        // 播到下一行时那一行自动升到第一行，不会一路播到看不见的行；
+        // 用户刚碰过谱面时渲染器自己跳过滚动，不跟手指抢视口。
+        // Java 只在起播 / 播放中跳转的第一帧强制滚一次。
+        boolean force = mPreviewScrollPending;
+        mPreviewScrollPending = false;
+        mSheet.followCursor(measure, offset, voice, force);
     }
 
     /** 底部状态行（只写小节）的底层 setter。 */

@@ -1553,11 +1553,23 @@ public class SheetView extends WebView {
     }
 
     /**
-     * @param scroll false 时只挪光标、不滚谱面 —— 试听过程中用户自己滚了谱之后
-     *               就不该再把视口拽回播放的那一行（只在起播时跟一次即可）。
+     * @param scroll false 时只挪光标、不滚谱面 —— 点谱面定位、退出演奏补画光标这类
+     *               "位置别动"的场景用它；播放中的跟随帧走 {@link #followCursor}。
      */
     public void moveCursor(int measure, int offset, int voice, boolean scroll) {
         moveCursorAt(measure, offset, voice, scroll);
+    }
+
+    /**
+     * 播放中的跟随帧：与演奏态走**同一条**渲染器路径（moveCursor2，不带 wb_no_scroll）。
+     *
+     * 渲染器每帧都会把当前小节顶到视口顶部，于是播到下一行时那一行自动升到第一行，
+     * 不会一路播到看不见的行；最近 2s 碰过屏幕时它自己跳过滚动，不跟手指抢视口。
+     *
+     * @param forceScroll true = 无视"最近碰过屏幕"强制滚（起播 / 播放中跳转）
+     */
+    public void followCursor(int measure, int offset, int voice, boolean forceScroll) {
+        moveCursor2(measure, offset, voice, true, mPerformMode, forceScroll);
     }
 
     /** 用户在谱面上的动作：scroll=true 表示真的在滚谱面，false 只是按下（点击/点音符）。 */
@@ -1565,7 +1577,7 @@ public class SheetView extends WebView {
         void onUserAction(boolean scroll);
     }
 
-    /** 监听用户在谱面上的动作（试听时据此决定要不要暂停跟随）。 */
+    /** 监听用户在谱面上的动作（演奏的视口跟随据此决定要不要拉回光标）。 */
     public void setUserActionListener(UserActionListener l) {
         mUserAction = l;
         setOnTouchListener((v, e) -> {
@@ -1871,6 +1883,15 @@ public class SheetView extends WebView {
     private void freezeAutoScroll(boolean on) {
         if (mDestroyed) return;
         safeEval("(function(){window.__wbFreezeAutoScroll=" + (on ? "1" : "0") + ";})()");
+    }
+
+    /**
+     * 立刻解掉上面的冻结窗口。试听起播时调：跟随帧全靠渲染器自己滚，
+     * 冻结窗口会把它们吞掉，表现为"刚点试听那一下不跟随"。
+     */
+    public void unfreezeAutoScroll() {
+        mUi.removeCallbacks(mUnfreezeScroll);
+        freezeAutoScroll(false);
     }
 
     /**

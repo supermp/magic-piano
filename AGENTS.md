@@ -168,6 +168,8 @@ python tools/deploy.py --apk-only --serial <serial>
 - 没捕获到钢琴声音，或光标从未离开起点时，静默退出演奏：不弹结算/成绩卡、不画红叉。
 - native `ufpFinish` 耗时随输入长度增长；Java 只能及时显示同一张结算卡，不能把它变成快速操作。
 - 反复记号当前不展开：`ufpCreateMP(..., false, ...)`，试听也不启用 repeat。开启前必须重新验证光标、进度、选段和结果位置。
+- 试听与演奏的滚屏跟随必须走同一条渲染器路径：播放中的光标帧走 `SheetView.followCursor`（`moveCursor2` 不带 `wb_no_scroll`），渲染器每帧把当前小节顶到视口顶部，播到下一行时那一行升到第一行，不会播到看不见的行；Java 只在起播 / 播放中跳转的第一帧强制滚。不要在试听侧另加可见性轮询或"只挪光标不滚"的分支，两套行为不一致就会一边跟一边不跟。
+- 试听起播要解掉退出演奏留下的非强制滚动冻结（`unfreezeAutoScroll`），否则跟随帧会被冻结窗口吞掉。
 
 ## 6. 谱面与交互约束
 
@@ -195,7 +197,7 @@ python tools/deploy.py --apk-only --serial <serial>
 - deep traversal 常规每轮跑满 8ms 让出，跳转等待放宽到 128ms；渲染调度必须使用 setTimeout，不恢复 MessageChannel。
 - 注入的 `#viewer path,#viewer line{stroke-width:1}` 会盖掉所有 path/line 的 `stroke-width` **属性**（CSS 优先级高于 presentation attribute）。要给某个 path 自定义描边，必须同时写 inline style（`el.style.strokeWidth`），只设 `setAttribute("stroke-width", …)` 不生效 —— 选段端点就是靠补回 inline style 才恢复到旧版粗细的。
 - 常规渲染日志默认静默，错误（error/failed/failure/exception/fatal/crash）仍走 `console.error`；完整日志由调试会话打开（`SheetView.setRenderDebug` 注入 `window.__wbRenderDebug`），不要把逐行日志接回 Binder/UI 线程。
-- 恢复/跳转到未渲染位置时显示载入卡；跳转/恢复以 `wbMeasureVisible` 从目标谱行（必要时回退音符节点）测得的屏幕坐标与视口有交集、且节点已挂载为完成判据；恢复同样走这条判据，并保留光标落位兜底、取消与完整状态回滚。试听跟随仍用布局坐标 `ly*zoom` 与 `scrollY` 比较，不依赖谱行是否挂载。
+- 恢复/跳转到未渲染位置时显示载入卡；跳转/恢复以 `wbMeasureVisible` 从目标谱行（必要时回退音符节点）测得的屏幕坐标与视口有交集、且节点已挂载为完成判据；恢复同样走这条判据，并保留光标落位兜底、取消与完整状态回滚。演奏的停手拉回仍用布局坐标 `ly*zoom` 与 `scrollY` 比较，不依赖谱行是否挂载。
 - 恢复远跳时，目标行未布局/未挂载前不要滚动、不要把 `wbMeasureVisible` 的 `found=false` 当作已完成；目标行画出后先发起一次目标滚动（首次滚动只以 `lastDrawnMeasure` 到达目标为条件，不以 `found/vis` 为前提，滚动前目标行通常未挂载），并**等一次重排再判**（`RESTORE_SETTLE_MS`）：滚动后立即拿到的回执可能仍反映滚动前的布局（或来自滚动前的查询），`found` 仍可能为 false，据此判定会直接掉进"光标已落位"的兜底分支，`vis` 主判据等于没生效。轮询按查询发出时刻丢弃滚动前的迟到回执。`wbMeasureVisible` 用目标谱行的 `getBoundingClientRect()`（行不可用时回退到音符节点）返回屏幕 CSS 坐标，不再用 `y*zoom` 与 `scrollY` 比较；光标已落到目标但坐标仍判 false 时按落位解锁。
 - 恢复或远跳转后选段端点行可能晚布局：`sectionRefresh` 只重画现有括号，端点就绪时用 `listAllChordContainer` 补算段内音符集合（2.7.0 已删掉 `collectSectionKeys`）；空集/未到时不判段外，起终点始终放行。
 - 选段补画 dirty 由 `onSectionSet`（完整区间回调）、`beginJumpWait` / `restoreSection` 标记；新增整页重建入口必须在那里补标记。deferred 重试上限 5 次（每 800ms 一次），超了保留 dirty、只等渲染事件。
